@@ -123,10 +123,43 @@ jobs:
           cache-to: type=gha,mode=max,scope=yukideck-release
           provenance: false
 
-  collector:
-    name: Build Collector (${{ matrix.name }})
+  prepare_collector:
+    name: Check for Reusable Collector
     needs: validate
     if: needs.validate.outputs.is_valid == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      source: ${{ steps.reuse.outputs.source }}
+      build_tag: ${{ steps.reuse.outputs.build_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check build inputs and verify release assets
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! /usr/bin/python3 -c 'import yaml'; then
+            sudo apt-get install -y python3-yaml
+          fi
+          /usr/bin/python3 .github/scripts/reuse_collector.py
+
+      - name: Stage verified binaries and checksums for this release
+        if: steps.reuse.outputs.source != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: reused-collector
+          path: ${{ runner.temp }}/verified-collector/
+          if-no-files-found: error
+
+  collector:
+    name: Build Collector (${{ matrix.name }})
+    needs: [validate, prepare_collector]
+    if: needs.validate.outputs.is_valid == 'true' && needs.prepare_collector.outputs.source == ''
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -200,8 +233,12 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: [validate, docker, collector]
-    if: needs.validate.outputs.is_valid == 'true'
+    needs: [validate, docker, prepare_collector, collector]
+    if: >-
+      !cancelled() && needs.validate.outputs.is_valid == 'true' &&
+      needs.docker.result == 'success' && needs.prepare_collector.result == 'success' &&
+      (needs.collector.result == 'success' ||
+       (needs.collector.result == 'skipped' && needs.prepare_collector.outputs.source != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -212,15 +249,19 @@ jobs:
       - name: Download collector artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: yukideck-collector-*
+          pattern: ${{ needs.prepare_collector.outputs.source != '' && 'reused-collector' || 'yukideck-collector-*' }}
           path: dist
           merge-multiple: true
 
-      - name: Generate collector checksums
-        run: |
-          cd dist
-          sha256sum yukideck-collector-* | sort > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+      - name: Generate checksums for newly built binaries
+        if: needs.prepare_collector.outputs.source == ''
+        working-directory: dist
+        shell: bash
+        run: sha256sum yukideck-collector-* | sort > SHA256SUMS.txt
+
+      - name: Verify collector files before publishing
+        working-directory: dist
+        run: sha256sum --check --strict SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
@@ -228,6 +269,8 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.validate.outputs.version }}
           IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          COLLECTOR_BUILD_TAG: ${{ needs.prepare_collector.outputs.build_tag || github.ref_name }}
+          COLLECTOR_SOURCE: ${{ needs.prepare_collector.outputs.source }}
           DIGEST: ${{ needs.docker.outputs.digest }}
           REPO: ${{ github.repository }}
         run: |
@@ -245,6 +288,9 @@ jobs:
           - **Digest**: \`${DIGEST}\`
 
           ### Collector Binaries (\`yukideck-collector\`)
+
+          - **Collector build tag**: \`${COLLECTOR_BUILD_TAG}\`
+          ${COLLECTOR_SOURCE:+- Reused from release \`${COLLECTOR_SOURCE}\`}
 
           Prebuilt local probe binaries attached to this release (see \`SHA256SUMS.txt\`):
 
