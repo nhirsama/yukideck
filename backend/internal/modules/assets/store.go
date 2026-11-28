@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -54,8 +55,9 @@ type Store interface {
 	// Items
 	ListItems(ctx context.Context, userID int64) ([]sqlcgen.AssetsItem, error)
 	GetItem(ctx context.Context, userID, id int64) (sqlcgen.AssetsItem, error)
-	CreateItemWithTags(ctx context.Context, arg sqlcgen.CreateItemParams, tagIDs []int64) (sqlcgen.AssetsItem, error)
+	CreateItemWithTags(ctx context.Context, arg sqlcgen.CreateItemParams, tagIDs []int64, initialTxs []sqlcgen.CreateTransactionParams) (sqlcgen.AssetsItem, error)
 	UpdateItemWithTags(ctx context.Context, arg sqlcgen.UpdateItemParams, tagIDs []int64) (sqlcgen.AssetsItem, error)
+	UpdateItemPaidUntil(ctx context.Context, userID, id int64, paidUntil *time.Time) (sqlcgen.AssetsItem, error)
 	DeleteItem(ctx context.Context, userID, id int64) error
 	AdjustItemUsageCount(ctx context.Context, userID, id int64, delta int32) (sqlcgen.AssetsItem, error)
 	RetireItem(ctx context.Context, arg sqlcgen.RetireItemParams) (sqlcgen.AssetsItem, error)
@@ -78,6 +80,8 @@ type Store interface {
 	// Exchange rates
 	ListExchangeRates(ctx context.Context, baseCurrency string) ([]sqlcgen.AssetsExchangeRate, error)
 	UpsertExchangeRate(ctx context.Context, arg sqlcgen.UpsertExchangeRateParams) error
+	ListHistoricalExchangeRates(ctx context.Context, baseCurrency string) ([]sqlcgen.AssetsHistoricalExchangeRate, error)
+	UpsertHistoricalExchangeRates(ctx context.Context, rows []sqlcgen.UpsertHistoricalExchangeRateParams) error
 }
 
 type PGStore struct {
@@ -441,7 +445,12 @@ func (s *PGStore) GetItem(ctx context.Context, userID, id int64) (sqlcgen.Assets
 	return row, nil
 }
 
-func (s *PGStore) CreateItemWithTags(ctx context.Context, arg sqlcgen.CreateItemParams, tagIDs []int64) (sqlcgen.AssetsItem, error) {
+func (s *PGStore) CreateItemWithTags(
+	ctx context.Context,
+	arg sqlcgen.CreateItemParams,
+	tagIDs []int64,
+	initialTxs []sqlcgen.CreateTransactionParams,
+) (sqlcgen.AssetsItem, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return sqlcgen.AssetsItem{}, httpx.Internal("开启事务失败", err)
@@ -464,10 +473,29 @@ func (s *PGStore) CreateItemWithTags(ctx context.Context, arg sqlcgen.CreateItem
 			return sqlcgen.AssetsItem{}, httpx.Internal("关联物品标签失败", err)
 		}
 	}
+	for _, txArg := range initialTxs {
+		txArg.UserID = arg.UserID
+		txArg.ItemID = item.ID
+		if _, err := qtx.CreateTransaction(ctx, txArg); err != nil {
+			return sqlcgen.AssetsItem{}, httpx.Internal("创建初始附加收支失败", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return sqlcgen.AssetsItem{}, httpx.Internal("提交事务失败", err)
 	}
 	return item, nil
+}
+
+func (s *PGStore) UpdateItemPaidUntil(ctx context.Context, userID, id int64, paidUntil *time.Time) (sqlcgen.AssetsItem, error) {
+	row, err := s.q.UpdateItemPaidUntil(ctx, sqlcgen.UpdateItemPaidUntilParams{
+		UserID:    userID,
+		ID:        id,
+		PaidUntil: paidUntil,
+	})
+	if err != nil {
+		return sqlcgen.AssetsItem{}, mapPGError(err, "物品不存在", "更新失败")
+	}
+	return row, nil
 }
 
 func (s *PGStore) UpdateItemWithTags(ctx context.Context, arg sqlcgen.UpdateItemParams, tagIDs []int64) (sqlcgen.AssetsItem, error) {
@@ -655,4 +683,30 @@ func (s *PGStore) ListExchangeRates(ctx context.Context, baseCurrency string) ([
 
 func (s *PGStore) UpsertExchangeRate(ctx context.Context, arg sqlcgen.UpsertExchangeRateParams) error {
 	return s.q.UpsertExchangeRate(ctx, arg)
+}
+
+func (s *PGStore) ListHistoricalExchangeRates(ctx context.Context, baseCurrency string) ([]sqlcgen.AssetsHistoricalExchangeRate, error) {
+	return s.q.ListHistoricalExchangeRates(ctx, baseCurrency)
+}
+
+func (s *PGStore) UpsertHistoricalExchangeRates(ctx context.Context, rows []sqlcgen.UpsertHistoricalExchangeRateParams) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return httpx.Internal("开启历史汇率事务失败", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := s.q.WithTx(tx)
+	for _, r := range rows {
+		if err := qtx.UpsertHistoricalExchangeRate(ctx, r); err != nil {
+			return httpx.Internal("写入历史汇率缓存失败", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return httpx.Internal("提交历史汇率事务失败", err)
+	}
+	return nil
 }

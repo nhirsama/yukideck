@@ -27,6 +27,7 @@ type memStore struct {
 	itemTags   map[int64]map[int64]bool
 	txs        map[int64]sqlcgen.AssetsTransaction
 	rates      map[string]sqlcgen.AssetsExchangeRate
+	histRates  map[string]sqlcgen.AssetsHistoricalExchangeRate
 }
 
 func newMemStore() *memStore {
@@ -41,6 +42,7 @@ func newMemStore() *memStore {
 		itemTags:   make(map[int64]map[int64]bool),
 		txs:        make(map[int64]sqlcgen.AssetsTransaction),
 		rates:      make(map[string]sqlcgen.AssetsExchangeRate),
+		histRates:  make(map[string]sqlcgen.AssetsHistoricalExchangeRate),
 	}
 }
 
@@ -398,7 +400,7 @@ func (m *memStore) GetItem(_ context.Context, userID, id int64) (sqlcgen.AssetsI
 	return it, nil
 }
 
-func (m *memStore) CreateItemWithTags(_ context.Context, arg sqlcgen.CreateItemParams, tagIDs []int64) (sqlcgen.AssetsItem, error) {
+func (m *memStore) CreateItemWithTags(_ context.Context, arg sqlcgen.CreateItemParams, tagIDs []int64, initialTxs []sqlcgen.CreateTransactionParams) (sqlcgen.AssetsItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -408,13 +410,23 @@ func (m *memStore) CreateItemWithTags(_ context.Context, arg sqlcgen.CreateItemP
 		ChannelID: arg.ChannelID, LocationID: arg.LocationID, Name: arg.Name, Icon: arg.Icon,
 		ImageUrl: arg.ImageUrl, PriceCents: arg.PriceCents, Currency: arg.Currency, PurchasedAt: arg.PurchasedAt,
 		PricingMode: arg.PricingMode, Status: arg.Status, ExpectedRetireAt: arg.ExpectedRetireAt,
-		WarrantyUntil: arg.WarrantyUntil, UsageCount: arg.UsageCount, SoldCurrency: "CNY",
-		Note: arg.Note, SortOrder: int32(id), CreatedAt: now, UpdatedAt: now,
+		WarrantyUntil: arg.WarrantyUntil, UsageCount: arg.UsageCount,
+		BillingInterval: arg.BillingInterval, BillingUnit: arg.BillingUnit,
+		BillingAnchorDate: arg.BillingAnchorDate, AutoRenew: arg.AutoRenew, PaidUntil: arg.PaidUntil,
+		SoldCurrency: "CNY", Note: arg.Note, SortOrder: int32(id), CreatedAt: now, UpdatedAt: now,
 	}
 	m.items[id] = it
 	m.itemTags[id] = make(map[int64]bool)
 	for _, tid := range tagIDs {
 		m.itemTags[id][tid] = true
+	}
+	for _, txArg := range initialTxs {
+		txID := m.allocID()
+		m.txs[txID] = sqlcgen.AssetsTransaction{
+			ID: txID, UserID: arg.UserID, ItemID: id, Type: txArg.Type,
+			AmountCents: txArg.AmountCents, Currency: txArg.Currency, OccurredAt: txArg.OccurredAt,
+			IncludeInCost: txArg.IncludeInCost, Note: txArg.Note, CreatedAt: now,
+		}
 	}
 	return it, nil
 }
@@ -441,6 +453,11 @@ func (m *memStore) UpdateItemWithTags(_ context.Context, arg sqlcgen.UpdateItemP
 	it.ExpectedRetireAt = arg.ExpectedRetireAt
 	it.WarrantyUntil = arg.WarrantyUntil
 	it.UsageCount = arg.UsageCount
+	it.BillingInterval = arg.BillingInterval
+	it.BillingUnit = arg.BillingUnit
+	it.BillingAnchorDate = arg.BillingAnchorDate
+	it.AutoRenew = arg.AutoRenew
+	it.PaidUntil = arg.PaidUntil
 	it.Note = arg.Note
 	it.UpdatedAt = time.Now()
 	m.items[arg.ID] = it
@@ -450,6 +467,19 @@ func (m *memStore) UpdateItemWithTags(_ context.Context, arg sqlcgen.UpdateItemP
 			m.itemTags[arg.ID][tid] = true
 		}
 	}
+	return it, nil
+}
+
+func (m *memStore) UpdateItemPaidUntil(_ context.Context, userID, id int64, paidUntil *time.Time) (sqlcgen.AssetsItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it, ok := m.items[id]
+	if !ok || it.UserID != userID {
+		return sqlcgen.AssetsItem{}, httpx.NotFound("物品不存在")
+	}
+	it.PaidUntil = paidUntil
+	it.UpdatedAt = time.Now()
+	m.items[id] = it
 	return it, nil
 }
 
@@ -676,6 +706,35 @@ func (m *memStore) UpsertExchangeRate(_ context.Context, arg sqlcgen.UpsertExcha
 		Rate:          arg.Rate,
 		Source:        arg.Source,
 		FetchedAt:     arg.FetchedAt,
+	}
+	return nil
+}
+
+func (m *memStore) ListHistoricalExchangeRates(_ context.Context, baseCurrency string) ([]sqlcgen.AssetsHistoricalExchangeRate, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]sqlcgen.AssetsHistoricalExchangeRate, 0, len(m.histRates))
+	for _, r := range m.histRates {
+		if r.BaseCurrency == baseCurrency {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) UpsertHistoricalExchangeRates(_ context.Context, rows []sqlcgen.UpsertHistoricalExchangeRateParams) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range rows {
+		key := r.RateDate.Format(dateLayout) + ":" + r.BaseCurrency + "->" + r.QuoteCurrency
+		m.histRates[key] = sqlcgen.AssetsHistoricalExchangeRate{
+			RateDate:      r.RateDate,
+			BaseCurrency:  r.BaseCurrency,
+			QuoteCurrency: r.QuoteCurrency,
+			Rate:          r.Rate,
+			Source:        r.Source,
+			FetchedAt:     r.FetchedAt,
+		}
 	}
 	return nil
 }
@@ -959,5 +1018,316 @@ func TestRatesFallbackWhenUpstreamUnavailable(t *testing.T) {
 	}
 	if got.Rates["USD"] <= 0 || got.Rates["EUR"] <= 0 {
 		t.Fatalf("invalid fallback rates: %+v", got.Rates)
+	}
+}
+
+func TestRecurringProrationHistoricalFXInitialTxAndSummary(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+
+	var histRequests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/latest" {
+			// Live rate: 1 USD = 8.0 CNY (0.125), 1 EUR = 8.0 CNY (0.125)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"base": "CNY",
+				"rates": map[string]float64{
+					"USD": 0.125,
+					"EUR": 0.125,
+				},
+			})
+			return
+		}
+		// Historical range request
+		histRequests++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"base": "CNY",
+			"rates": map[string]map[string]float64{
+				// 2026-03-10: 1 USD = 7.0 CNY (1/7)
+				"2026-03-10": {"USD": 1.0 / 7.0, "EUR": 0.125},
+				// 2026-04-01: 1 USD = 7.5 CNY (1/7.5)
+				"2026-04-01": {"USD": 1.0 / 7.5, "EUR": 0.125},
+				// 2026-05-01 (Friday): 1 USD = 8.0 CNY (1/8) -> also covers weekend 2026-05-02/03
+				"2026-05-01": {"USD": 1.0 / 8.0, "EUR": 0.125},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	rates := NewRatesProvider(store, 2*time.Second, nil)
+	rates.endpoint = srv.URL + "/v1/latest?base=CNY&symbols=USD,EUR"
+	svc := NewService(store, rates, nil)
+
+	today := "2026-05-03"
+	anchor := "2026-04-01"
+	autoRenew := true
+	iv1 := int32(1)
+	incTrue := true
+
+	// Subscribed on 2026-03-10 ($31/month), billing day = 2026-04-01:
+	// - Period 0 (prorated 2026-03-10..2026-04-01): 22/31 days * $31 = $22.00 @ 7.0 = 154.00 CNY
+	// - Period 1 (full 2026-04-01..2026-05-01): $31.00 @ 7.5 = 232.50 CNY
+	// - Period 2 (full 2026-05-01..2026-06-01): $31.00 @ 8.0 = 248.00 CNY
+	// - Initial setup fee: $10 on 2026-03-10 @ 7.0 = 70.00 CNY
+	// TotalInvested = 154 + 232.5 + 248 + 70 = 704.50 CNY
+	// Ongoing monthly cost (at live 8.0): $31 * 8.0 = 248.00 CNY, yearly = 2976.00 CNY
+	sub, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:              "海外云主机",
+		Price:             31,
+		Currency:          "USD",
+		PurchasedAt:       "2026-03-10",
+		PricingMode:       "recurring",
+		BillingInterval:   &iv1,
+		BillingUnit:       "month",
+		BillingAnchorDate: &anchor,
+		AutoRenew:         &autoRenew,
+		InitialTransactions: []UpsertTransactionInput{
+			{
+				Type:          "expense",
+				Amount:        10,
+				Currency:      "USD",
+				OccurredAt:    "2026-03-10",
+				IncludeInCost: &incTrue,
+				Note:          "初装费",
+			},
+		},
+	}, today)
+	if err != nil {
+		t.Fatalf("CreateItem recurring: %v", err)
+	}
+
+	if sub.BillingCycles != 3 {
+		t.Fatalf("expected 3 billing cycles, got %d", sub.BillingCycles)
+	}
+	if math.Abs(sub.TotalInvested-704.5) > 0.02 {
+		t.Fatalf("expected total_invested 704.50, got %.2f", sub.TotalInvested)
+	}
+	if sub.MonthlyCost == nil || math.Abs(*sub.MonthlyCost-248.0) > 0.02 {
+		t.Fatalf("expected monthly_cost 248.00, got %v", sub.MonthlyCost)
+	}
+	if sub.YearlyCost == nil || math.Abs(*sub.YearlyCost-2976.0) > 0.02 {
+		t.Fatalf("expected yearly_cost 2976.00, got %v", sub.YearlyCost)
+	}
+	if sub.NextBillingDate == nil || *sub.NextBillingDate != "2026-06-01" {
+		t.Fatalf("expected next_billing_date 2026-06-01, got %v", sub.NextBillingDate)
+	}
+
+	detail, err := svc.GetItemDetail(ctx, 1, sub.ID, today, "")
+	if err != nil {
+		t.Fatalf("GetItemDetail: %v", err)
+	}
+	if len(detail.BillingRecords) != 3 {
+		t.Fatalf("expected 3 billing records, got %d", len(detail.BillingRecords))
+	}
+	if len(detail.Transactions) != 1 || math.Abs(detail.Transactions[0].ConvertedAmount-70.0) > 0.02 {
+		t.Fatalf("expected initial transaction converted to 70.00 CNY, got %+v", detail.Transactions)
+	}
+	// Historical range should have been fetched at most once (cached in memory + DB thereafter).
+	if histRequests != 1 {
+		t.Fatalf("expected exactly 1 historical FX HTTP request, got %d", histRequests)
+	}
+
+	// Verify summary excludes recurring item from TotalAsset while including it in TotalInvested & MonthlyCost.
+	if _, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:        "机械键盘",
+		Price:       1000,
+		Currency:    "CNY",
+		PurchasedAt: "2026-05-03",
+		PricingMode: "none",
+	}, today); err != nil {
+		t.Fatalf("CreateItem normal: %v", err)
+	}
+	list, err := svc.ListItems(ctx, 1, ItemListFilter{Today: today})
+	if err != nil {
+		t.Fatalf("ListItems: %v", err)
+	}
+	if math.Abs(list.Summary.TotalAsset-1000.0) > 0.01 {
+		t.Fatalf("expected total_asset 1000 (excluding recurring), got %.2f", list.Summary.TotalAsset)
+	}
+	if math.Abs(list.Summary.TotalInvested-1704.5) > 0.02 {
+		t.Fatalf("expected total_invested 1704.50, got %.2f", list.Summary.TotalInvested)
+	}
+	if math.Abs(list.Summary.TotalMonthlyCost-248.0) > 0.02 || math.Abs(list.Summary.TotalYearlyCost-2976.0) > 0.02 {
+		t.Fatalf("expected exact summary monthly=248 yearly=2976, got %+v", list.Summary)
+	}
+}
+
+func TestRecurringNonAutoRenewFixedTermAndExpiry(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t, 0.14, 0.13)
+
+	noAuto := false
+	paidUntil := "2026-01-31"
+	// Fixed-term annual pass: 2025-01-31 ~ 2026-01-31, 120 CNY -> expired on 2026-02-10.
+	card, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:        "年度会员卡",
+		Price:       120,
+		Currency:    "CNY",
+		PurchasedAt: "2025-01-31",
+		PricingMode: "recurring",
+		AutoRenew:   &noAuto,
+		PaidUntil:   &paidUntil,
+	}, "2026-02-10")
+	if err != nil {
+		t.Fatalf("CreateItem annual card: %v", err)
+	}
+	if card.BillingStatus != "expired" {
+		t.Fatalf("expected expired status on 2026-02-10, got %s", card.BillingStatus)
+	}
+	if card.DailyCost != nil || card.MonthlyCost != nil {
+		t.Fatalf("expected nil ongoing cost for expired fixed-term card, got daily=%v monthly=%v", card.DailyCost, card.MonthlyCost)
+	}
+	if card.BillingCycles != 1 || math.Abs(card.TotalInvested-120) > 0.01 {
+		t.Fatalf("expected 1 charge & 120 invested, got cycles=%d invested=%.2f", card.BillingCycles, card.TotalInvested)
+	}
+
+	// Active fixed-term pass: 2026-01-01 ~ 2027-01-01 (exact 1 year), 120 CNY -> active on 2026-02-10.
+	activeEnd := "2027-01-01"
+	activeCard, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:        "在期年卡",
+		Price:       120,
+		Currency:    "CNY",
+		PurchasedAt: "2026-01-01",
+		PricingMode: "recurring",
+		AutoRenew:   &noAuto,
+		PaidUntil:   &activeEnd,
+	}, "2026-02-10")
+	if err != nil {
+		t.Fatalf("CreateItem active annual card: %v", err)
+	}
+	if activeCard.BillingStatus != "active" {
+		t.Fatalf("expected active status, got %s", activeCard.BillingStatus)
+	}
+	if math.Abs(activeCard.TotalInvested-120) > 0.01 {
+		t.Fatalf("expected 120 invested (no monthly overcharging), got %.2f", activeCard.TotalInvested)
+	}
+	if activeCard.YearlyCost == nil || math.Abs(*activeCard.YearlyCost-120) > 0.01 || activeCard.MonthlyCost == nil || math.Abs(*activeCard.MonthlyCost-10) > 0.01 {
+		t.Fatalf("expected yearly=120 monthly=10, got y=%v m=%v", activeCard.YearlyCost, activeCard.MonthlyCost)
+	}
+	if activeCard.BillingInterval != 1 || activeCard.BillingUnit != "year" {
+		t.Fatalf("expected inferred billing cycle 1 year, got %d %s", activeCard.BillingInterval, activeCard.BillingUnit)
+	}
+
+	// 3-month quarterly pass (inclusive end 2026-01-01 ~ 2026-03-31) -> infers 3 months, 90 CNY -> 30/mo.
+	qEnd := "2026-03-31"
+	qCard, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:        "季卡",
+		Price:       90,
+		Currency:    "CNY",
+		PurchasedAt: "2026-01-01",
+		PricingMode: "recurring",
+		AutoRenew:   &noAuto,
+		PaidUntil:   &qEnd,
+	}, "2026-01-15")
+	if err != nil {
+		t.Fatalf("CreateItem quarterly card: %v", err)
+	}
+	if qCard.BillingInterval != 3 || qCard.BillingUnit != "month" {
+		t.Fatalf("expected inferred billing cycle 3 month, got %d %s", qCard.BillingInterval, qCard.BillingUnit)
+	}
+	if qCard.MonthlyCost == nil || math.Abs(*qCard.MonthlyCost-30.0) > 0.01 {
+		t.Fatalf("expected monthly=30 for 3-month 90 CNY pass, got %v", qCard.MonthlyCost)
+	}
+
+	// Arbitrary 45-day fixed-term pass: 2026-01-01 ~ 2026-02-15, 90 CNY -> daily = 2.00.
+	shortEnd := "2026-02-15"
+	shortCard, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:        "45天体验卡",
+		Price:       90,
+		Currency:    "CNY",
+		PurchasedAt: "2026-01-01",
+		PricingMode: "recurring",
+		AutoRenew:   &noAuto,
+		PaidUntil:   &shortEnd,
+	}, "2026-01-10")
+	if err != nil {
+		t.Fatalf("CreateItem short pass: %v", err)
+	}
+	if shortCard.DailyCost == nil || math.Abs(*shortCard.DailyCost-2.0) > 0.01 {
+		t.Fatalf("expected daily=2.00 for 45-day 90 CNY pass, got %v", shortCard.DailyCost)
+	}
+}
+
+func TestFrankfurterV2RUBHistoricalAndUpcomingRecurring(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+
+	var histRequests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("from") != "" {
+			histRequests++
+			// Frankfurter v2 historical array response (with RUB)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"date": "2026-03-01", "base": "CNY", "quote": "USD", "rate": 0.14},
+				{"date": "2026-03-01", "base": "CNY", "quote": "EUR", "rate": 0.13},
+				// 1 CNY = 10 RUB -> 1000 RUB = 100 CNY
+				{"date": "2026-03-01", "base": "CNY", "quote": "RUB", "rate": 10.0},
+				{"date": "2026-04-01", "base": "CNY", "quote": "USD", "rate": 0.14},
+				{"date": "2026-04-01", "base": "CNY", "quote": "EUR", "rate": 0.13},
+				// 1 CNY = 12.5 RUB -> 1000 RUB = 80 CNY
+				{"date": "2026-04-01", "base": "CNY", "quote": "RUB", "rate": 12.5},
+			})
+			return
+		}
+		// Frankfurter v2 live array response: 1 CNY = 12.5 RUB (1000 RUB = 80 CNY)
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"date": "2026-04-15", "base": "CNY", "quote": "USD", "rate": 0.14},
+			{"date": "2026-04-15", "base": "CNY", "quote": "EUR", "rate": 0.13},
+			{"date": "2026-04-15", "base": "CNY", "quote": "RUB", "rate": 12.5},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	rates := NewRatesProvider(store, 2*time.Second, nil)
+	rates.endpoint = srv.URL + "/v2/rates?base=CNY&quotes=USD,EUR,RUB"
+	svc := NewService(store, rates, nil)
+
+	today := "2026-04-15"
+	iv1 := int32(1)
+	auto := true
+
+	// 1000 RUB/month from 2026-03-01:
+	// - 2026-03-01 @ 10 RUB/CNY = 100 CNY
+	// - 2026-04-01 @ 12.5 RUB/CNY = 80 CNY
+	// TotalInvested = 180 CNY; Ongoing MonthlyCost @ live 12.5 RUB/CNY = 80 CNY.
+	rubSub, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:            "俄区订阅",
+		Price:           1000,
+		Currency:        "RUB",
+		PurchasedAt:     "2026-03-01",
+		PricingMode:     "recurring",
+		BillingInterval: &iv1,
+		BillingUnit:     "month",
+		AutoRenew:       &auto,
+	}, today)
+	if err != nil {
+		t.Fatalf("CreateItem RUB: %v", err)
+	}
+	if rubSub.BillingCycles != 2 || math.Abs(rubSub.TotalInvested-180.0) > 0.02 {
+		t.Fatalf("expected 2 cycles & 180 CNY invested, got cycles=%d invested=%.2f", rubSub.BillingCycles, rubSub.TotalInvested)
+	}
+	if rubSub.MonthlyCost == nil || math.Abs(*rubSub.MonthlyCost-80.0) > 0.02 {
+		t.Fatalf("expected live monthly_cost 80 CNY, got %v", rubSub.MonthlyCost)
+	}
+	if histRequests != 1 {
+		t.Fatalf("expected 1 historical v2 request, got %d", histRequests)
+	}
+
+	// Future start date -> inferred status "upcoming", 0 billed cycles, nil ongoing cost.
+	upcoming, err := svc.CreateItem(ctx, 1, UpsertItemInput{
+		Name:            "下月生效订阅",
+		Price:           500,
+		Currency:        "RUB",
+		PurchasedAt:     "2026-05-01",
+		PricingMode:     "recurring",
+		BillingInterval: &iv1,
+		BillingUnit:     "month",
+		AutoRenew:       &auto,
+	}, today)
+	if err != nil {
+		t.Fatalf("CreateItem upcoming: %v", err)
+	}
+	if upcoming.BillingStatus != "upcoming" || upcoming.BillingCycles != 0 || upcoming.DailyCost != nil {
+		t.Fatalf("expected upcoming with 0 cycles & nil ongoing cost, got status=%s cycles=%d daily=%v", upcoming.BillingStatus, upcoming.BillingCycles, upcoming.DailyCost)
 	}
 }

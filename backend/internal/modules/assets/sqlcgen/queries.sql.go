@@ -19,7 +19,8 @@ RETURNING
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 `
 
 type AdjustItemUsageCountParams struct {
@@ -58,6 +59,11 @@ func (q *Queries) AdjustItemUsageCount(ctx context.Context, arg AdjustItemUsageC
 		&i.SortOrder,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
 	)
 	return i, err
 }
@@ -215,40 +221,48 @@ INSERT INTO assets_items (
     user_id, parent_id, category_id, channel_id, location_id,
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until,
     note, sort_order
 ) VALUES (
     $1, $2, $3, $4, $5,
     $6, $7, $8, $9, $10, $11,
     $12, $13, $14, $15, $16,
-    $17, $18
+    $17, $18, $19, $20, $21,
+    $22, $23
 )
 RETURNING
     id, user_id, parent_id, category_id, channel_id, location_id,
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 `
 
 type CreateItemParams struct {
-	UserID           int64
-	ParentID         *int64
-	CategoryID       *int64
-	ChannelID        *int64
-	LocationID       *int64
-	Name             string
-	Icon             string
-	ImageUrl         string
-	PriceCents       int64
-	Currency         string
-	PurchasedAt      time.Time
-	PricingMode      string
-	Status           string
-	ExpectedRetireAt *time.Time
-	WarrantyUntil    *time.Time
-	UsageCount       int32
-	Note             string
-	SortOrder        int32
+	UserID            int64
+	ParentID          *int64
+	CategoryID        *int64
+	ChannelID         *int64
+	LocationID        *int64
+	Name              string
+	Icon              string
+	ImageUrl          string
+	PriceCents        int64
+	Currency          string
+	PurchasedAt       time.Time
+	PricingMode       string
+	Status            string
+	ExpectedRetireAt  *time.Time
+	WarrantyUntil     *time.Time
+	UsageCount        int32
+	BillingInterval   int32
+	BillingUnit       string
+	BillingAnchorDate *time.Time
+	AutoRenew         bool
+	PaidUntil         *time.Time
+	Note              string
+	SortOrder         int32
 }
 
 func (q *Queries) CreateItem(ctx context.Context, arg CreateItemParams) (AssetsItem, error) {
@@ -269,6 +283,11 @@ func (q *Queries) CreateItem(ctx context.Context, arg CreateItemParams) (AssetsI
 		arg.ExpectedRetireAt,
 		arg.WarrantyUntil,
 		arg.UsageCount,
+		arg.BillingInterval,
+		arg.BillingUnit,
+		arg.BillingAnchorDate,
+		arg.AutoRenew,
+		arg.PaidUntil,
 		arg.Note,
 		arg.SortOrder,
 	)
@@ -300,6 +319,11 @@ func (q *Queries) CreateItem(ctx context.Context, arg CreateItemParams) (AssetsI
 		&i.SortOrder,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
 	)
 	return i, err
 }
@@ -571,7 +595,8 @@ SELECT
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 FROM assets_items
 WHERE user_id = $1 AND id = $2
 `
@@ -611,6 +636,11 @@ func (q *Queries) GetItem(ctx context.Context, arg GetItemParams) (AssetsItem, e
 		&i.SortOrder,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
 	)
 	return i, err
 }
@@ -795,6 +825,42 @@ func (q *Queries) ListExchangeRates(ctx context.Context, baseCurrency string) ([
 	return items, nil
 }
 
+const listHistoricalExchangeRates = `-- name: ListHistoricalExchangeRates :many
+
+SELECT rate_date, base_currency, quote_currency, rate, source, fetched_at
+FROM assets_historical_exchange_rates
+WHERE base_currency = $1
+ORDER BY rate_date ASC, quote_currency ASC
+`
+
+// Historical Exchange Rates
+func (q *Queries) ListHistoricalExchangeRates(ctx context.Context, baseCurrency string) ([]AssetsHistoricalExchangeRate, error) {
+	rows, err := q.db.Query(ctx, listHistoricalExchangeRates, baseCurrency)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AssetsHistoricalExchangeRate{}
+	for rows.Next() {
+		var i AssetsHistoricalExchangeRate
+		if err := rows.Scan(
+			&i.RateDate,
+			&i.BaseCurrency,
+			&i.QuoteCurrency,
+			&i.Rate,
+			&i.Source,
+			&i.FetchedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listItemTagIDs = `-- name: ListItemTagIDs :many
 SELECT tag_id
 FROM assets_item_tags
@@ -857,7 +923,8 @@ SELECT
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 FROM assets_items
 WHERE user_id = $1
 ORDER BY sort_order ASC, id ASC
@@ -900,6 +967,11 @@ func (q *Queries) ListItems(ctx context.Context, userID int64) ([]AssetsItem, er
 			&i.SortOrder,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.BillingInterval,
+			&i.BillingUnit,
+			&i.BillingAnchorDate,
+			&i.AutoRenew,
+			&i.PaidUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -1159,7 +1231,8 @@ RETURNING
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 `
 
 type RetireItemParams struct {
@@ -1210,6 +1283,11 @@ func (q *Queries) RetireItem(ctx context.Context, arg RetireItemParams) (AssetsI
 		&i.SortOrder,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
 	)
 	return i, err
 }
@@ -1230,7 +1308,8 @@ RETURNING
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 `
 
 type UnretireItemParams struct {
@@ -1268,6 +1347,11 @@ func (q *Queries) UnretireItem(ctx context.Context, arg UnretireItemParams) (Ass
 		&i.SortOrder,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
 	)
 	return i, err
 }
@@ -1354,51 +1438,62 @@ func (q *Queries) UpdateChannel(ctx context.Context, arg UpdateChannelParams) (A
 const updateItem = `-- name: UpdateItem :one
 UPDATE assets_items
 SET
-    parent_id          = $3,
-    category_id        = $4,
-    channel_id         = $5,
-    location_id        = $6,
-    name               = $7,
-    icon               = $8,
-    image_url          = $9,
-    price_cents        = $10,
-    currency           = $11,
-    purchased_at       = $12,
-    pricing_mode       = $13,
-    status             = $14,
-    expected_retire_at = $15,
-    warranty_until     = $16,
-    usage_count        = $17,
-    note               = $18,
-    updated_at         = NOW()
+    parent_id           = $3,
+    category_id         = $4,
+    channel_id          = $5,
+    location_id         = $6,
+    name                = $7,
+    icon                = $8,
+    image_url           = $9,
+    price_cents         = $10,
+    currency            = $11,
+    purchased_at        = $12,
+    pricing_mode        = $13,
+    status              = $14,
+    expected_retire_at  = $15,
+    warranty_until      = $16,
+    usage_count         = $17,
+    billing_interval    = $18,
+    billing_unit        = $19,
+    billing_anchor_date = $20,
+    auto_renew          = $21,
+    paid_until          = $22,
+    note                = $23,
+    updated_at          = NOW()
 WHERE user_id = $1 AND id = $2
 RETURNING
     id, user_id, parent_id, category_id, channel_id, location_id,
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 `
 
 type UpdateItemParams struct {
-	UserID           int64
-	ID               int64
-	ParentID         *int64
-	CategoryID       *int64
-	ChannelID        *int64
-	LocationID       *int64
-	Name             string
-	Icon             string
-	ImageUrl         string
-	PriceCents       int64
-	Currency         string
-	PurchasedAt      time.Time
-	PricingMode      string
-	Status           string
-	ExpectedRetireAt *time.Time
-	WarrantyUntil    *time.Time
-	UsageCount       int32
-	Note             string
+	UserID            int64
+	ID                int64
+	ParentID          *int64
+	CategoryID        *int64
+	ChannelID         *int64
+	LocationID        *int64
+	Name              string
+	Icon              string
+	ImageUrl          string
+	PriceCents        int64
+	Currency          string
+	PurchasedAt       time.Time
+	PricingMode       string
+	Status            string
+	ExpectedRetireAt  *time.Time
+	WarrantyUntil     *time.Time
+	UsageCount        int32
+	BillingInterval   int32
+	BillingUnit       string
+	BillingAnchorDate *time.Time
+	AutoRenew         bool
+	PaidUntil         *time.Time
+	Note              string
 }
 
 func (q *Queries) UpdateItem(ctx context.Context, arg UpdateItemParams) (AssetsItem, error) {
@@ -1420,6 +1515,11 @@ func (q *Queries) UpdateItem(ctx context.Context, arg UpdateItemParams) (AssetsI
 		arg.ExpectedRetireAt,
 		arg.WarrantyUntil,
 		arg.UsageCount,
+		arg.BillingInterval,
+		arg.BillingUnit,
+		arg.BillingAnchorDate,
+		arg.AutoRenew,
+		arg.PaidUntil,
 		arg.Note,
 	)
 	var i AssetsItem
@@ -1450,6 +1550,71 @@ func (q *Queries) UpdateItem(ctx context.Context, arg UpdateItemParams) (AssetsI
 		&i.SortOrder,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
+	)
+	return i, err
+}
+
+const updateItemPaidUntil = `-- name: UpdateItemPaidUntil :one
+UPDATE assets_items
+SET
+    paid_until = $3,
+    updated_at = NOW()
+WHERE user_id = $1 AND id = $2
+RETURNING
+    id, user_id, parent_id, category_id, channel_id, location_id,
+    name, icon, image_url, price_cents, currency, purchased_at,
+    pricing_mode, status, expected_retire_at, warranty_until, usage_count,
+    retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
+`
+
+type UpdateItemPaidUntilParams struct {
+	UserID    int64
+	ID        int64
+	PaidUntil *time.Time
+}
+
+func (q *Queries) UpdateItemPaidUntil(ctx context.Context, arg UpdateItemPaidUntilParams) (AssetsItem, error) {
+	row := q.db.QueryRow(ctx, updateItemPaidUntil, arg.UserID, arg.ID, arg.PaidUntil)
+	var i AssetsItem
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.ParentID,
+		&i.CategoryID,
+		&i.ChannelID,
+		&i.LocationID,
+		&i.Name,
+		&i.Icon,
+		&i.ImageUrl,
+		&i.PriceCents,
+		&i.Currency,
+		&i.PurchasedAt,
+		&i.PricingMode,
+		&i.Status,
+		&i.ExpectedRetireAt,
+		&i.WarrantyUntil,
+		&i.UsageCount,
+		&i.RetiredAt,
+		&i.RetireReason,
+		&i.SoldPriceCents,
+		&i.SoldCurrency,
+		&i.RetireNote,
+		&i.Note,
+		&i.SortOrder,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.BillingInterval,
+		&i.BillingUnit,
+		&i.BillingAnchorDate,
+		&i.AutoRenew,
+		&i.PaidUntil,
 	)
 	return i, err
 }
@@ -1594,6 +1759,36 @@ type UpsertExchangeRateParams struct {
 
 func (q *Queries) UpsertExchangeRate(ctx context.Context, arg UpsertExchangeRateParams) error {
 	_, err := q.db.Exec(ctx, upsertExchangeRate,
+		arg.BaseCurrency,
+		arg.QuoteCurrency,
+		arg.Rate,
+		arg.Source,
+		arg.FetchedAt,
+	)
+	return err
+}
+
+const upsertHistoricalExchangeRate = `-- name: UpsertHistoricalExchangeRate :exec
+INSERT INTO assets_historical_exchange_rates (rate_date, base_currency, quote_currency, rate, source, fetched_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (rate_date, base_currency, quote_currency) DO UPDATE SET
+    rate       = EXCLUDED.rate,
+    source     = EXCLUDED.source,
+    fetched_at = EXCLUDED.fetched_at
+`
+
+type UpsertHistoricalExchangeRateParams struct {
+	RateDate      time.Time
+	BaseCurrency  string
+	QuoteCurrency string
+	Rate          float64
+	Source        string
+	FetchedAt     time.Time
+}
+
+func (q *Queries) UpsertHistoricalExchangeRate(ctx context.Context, arg UpsertHistoricalExchangeRateParams) error {
+	_, err := q.db.Exec(ctx, upsertHistoricalExchangeRate,
+		arg.RateDate,
 		arg.BaseCurrency,
 		arg.QuoteCurrency,
 		arg.Rate,

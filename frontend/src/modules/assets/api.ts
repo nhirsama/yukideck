@@ -2,6 +2,7 @@ import { request } from '@/core/api';
 import { formatDateISOInTimezone, getActiveUserTimezone } from '@/core/timezone';
 import type {
   BatchItemInput,
+  BillingRecordView,
   CategoryView,
   ChannelView,
   ExchangeRatesView,
@@ -11,6 +12,7 @@ import type {
   ListItemsResponse,
   LocationView,
   MetaResponse,
+  RenewItemInput,
   ReorderInput,
   RetireItemInput,
   SummaryView,
@@ -31,6 +33,8 @@ export type Currency = UserSettings['display_currency'];
 export type CostPeriod = UserSettings['cost_period'];
 export type ViewMode = UserSettings['default_view'];
 export type PricingMode = ItemView['pricing_mode'];
+export type BillingUnit = ItemView['billing_unit'];
+export type BillingStatus = ItemView['billing_status'];
 export type ItemStatus = ItemView['status'];
 export type RetireReason = RetireItemInput['retire_reason'];
 export type WarrantyStatus = ItemView['warranty_status'];
@@ -48,6 +52,7 @@ export type SortBy =
 
 export type {
   BatchItemInput,
+  BillingRecordView as AssetBillingRecord,
   CategoryView as AssetCategory,
   ChannelView as AssetChannel,
   ExchangeRatesView as AssetRates,
@@ -57,6 +62,7 @@ export type {
   ListItemsResponse as AssetItemsResponse,
   LocationView as AssetLocation,
   MetaResponse as AssetMeta,
+  RenewItemInput,
   RetireItemInput,
   SummaryView as AssetSummary,
   TagView as AssetTag,
@@ -78,6 +84,7 @@ export interface AssetItemQuery {
   q?: string;
   category_id?: number | 'uncategorized' | '';
   exact_category?: boolean;
+  pricing_mode?: PricingMode | '';
   status?: ItemStatus | '';
   retire_reason?: RetireReason | '';
   min_price?: string;
@@ -192,6 +199,7 @@ export const assetsApi = {
       q: q.q?.trim(),
       category_id: q.category_id === '' ? undefined : q.category_id,
       exact_category: q.exact_category ? true : undefined,
+      pricing_mode: q.pricing_mode || undefined,
       status: q.status || undefined,
       retire_reason: q.retire_reason || undefined,
       min_price: q.min_price?.trim(),
@@ -230,6 +238,11 @@ export const assetsApi = {
     request<{ ok: boolean }>(`/api/v1/assets/items/${id}`, { method: 'DELETE' }),
   useItem: (id: number, payload: UseItemInput = { delta: 1 }) =>
     request<{ item: ItemView }>(`/api/v1/assets/items/${id}/use?today=${getLocalTodayString()}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  renewItem: (id: number, payload: RenewItemInput = { periods: 1 }) =>
+    request<{ item: ItemView }>(`/api/v1/assets/items/${id}/renew?today=${getLocalTodayString()}`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -284,6 +297,8 @@ export function currencySymbol(c: Currency | string): string {
       return '$';
     case 'EUR':
       return '€';
+    case 'RUB':
+      return '₽';
     default:
       return '¥';
   }
@@ -327,9 +342,183 @@ export const RETIRE_REASON_LABELS: Record<RetireReason, string> = {
 
 export const PRICING_MODE_LABELS: Record<PricingMode, string> = {
   time: '按时间计价',
+  recurring: '按周期计价',
   usage: '按次计价',
   none: '不计价',
 };
+
+export const BILLING_UNIT_LABELS: Record<BillingUnit, string> = {
+  day: '天',
+  month: '月',
+  year: '年',
+};
+
+export function formatBillingCycleShort(interval: number, unit: BillingUnit): string {
+  const n = Math.max(1, Math.floor(interval || 1));
+  const u = BILLING_UNIT_LABELS[unit] ?? '月';
+  return n === 1 ? u : `${n}${u}`;
+}
+
+export function formatBillingLabel(
+  status: BillingStatus,
+  autoRenew: boolean,
+  daysLeft?: number,
+): { text: string; tone: 'emerald' | 'amber' | 'red' | 'neutral' } | null {
+  if (status === 'none' || daysLeft === undefined) return null;
+  if (status === 'upcoming') {
+    return { text: `${Math.max(1, daysLeft)} 天后生效`, tone: 'neutral' };
+  }
+  if (autoRenew) {
+    if (daysLeft <= 0) {
+      return { text: '今天续费', tone: 'red' };
+    }
+    if (daysLeft === 1) {
+      return { text: '明天续费', tone: 'amber' };
+    }
+    if (daysLeft <= 7) {
+      return { text: `${daysLeft} 天后续费`, tone: 'amber' };
+    }
+    return { text: `${daysLeft} 天后续费`, tone: 'emerald' };
+  }
+  if (daysLeft < 0) {
+    return { text: `已到期 ${Math.abs(daysLeft)} 天`, tone: 'red' };
+  }
+  if (daysLeft === 0) {
+    return { text: '今天到期', tone: 'red' };
+  }
+  if (daysLeft === 1) {
+    return { text: '明天到期', tone: 'amber' };
+  }
+  if (daysLeft <= 30) {
+    return { text: `${daysLeft} 天后到期`, tone: 'amber' };
+  }
+  return { text: `剩 ${daysLeft} 天到期`, tone: 'emerald' };
+}
+
+function parseISODateUTC(s: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim());
+  if (!m) return null;
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+}
+
+function formatISODateUTC(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function addBillingCyclesUTC(anchor: Date, interval: number, unit: BillingUnit, k: number): Date {
+  const iv = Math.max(1, Math.floor(interval || 1));
+  if (k === 0) return new Date(anchor.getTime());
+  if (unit === 'day') {
+    return new Date(anchor.getTime() + iv * k * 86_400_000);
+  }
+  const deltaMonths = unit === 'year' ? iv * 12 * k : iv * k;
+  const totalMonths = anchor.getUTCFullYear() * 12 + anchor.getUTCMonth() + deltaMonths;
+  const y = Math.floor(totalMonths / 12);
+  const mo = ((totalMonths % 12) + 12) % 12;
+  const maxDay = new Date(Date.UTC(y, mo + 1, 0)).getUTCDate();
+  const day = Math.min(anchor.getUTCDate(), maxDay);
+  return new Date(Date.UTC(y, mo, day));
+}
+
+export function addBillingCycleISO(startISO: string, interval: number, unit: BillingUnit): string {
+  const start = parseISODateUTC(startISO);
+  if (!start) return '';
+  return formatISODateUTC(addBillingCyclesUTC(start, interval, unit, 1));
+}
+
+export function inferBillingCycleFromDates(
+  startISO: string,
+  endISO: string,
+): { interval: number; unit: BillingUnit } | null {
+  const start = parseISODateUTC(startISO);
+  const end = parseISODateUTC(endISO);
+  if (!start || !end) return null;
+  const days = Math.round((end.getTime() - start.getTime()) / 86_400_000);
+  if (days <= 0) return null;
+
+  // 1. Whole years (within ±3 days to handle leap years & inclusive end dates like Jan 1 ~ Dec 31)
+  const approxYears = Math.round(days / 365.2425);
+  if (approxYears >= 1) {
+    const target = addBillingCyclesUTC(start, approxYears, 'year', 1);
+    const diff = Math.abs(Math.round((end.getTime() - target.getTime()) / 86_400_000));
+    if (diff <= 3) {
+      return { interval: approxYears, unit: 'year' };
+    }
+  }
+
+  // 2. Whole months (within ±3 days)
+  const rawMonths =
+    (end.getUTCFullYear() - start.getUTCFullYear()) * 12 +
+    (end.getUTCMonth() - start.getUTCMonth());
+  let bestM = 0;
+  let bestDiff = 4;
+  for (const cand of [rawMonths - 1, rawMonths, rawMonths + 1]) {
+    if (cand < 1) continue;
+    const target = addBillingCyclesUTC(start, cand, 'month', 1);
+    const diff = Math.abs(Math.round((end.getTime() - target.getTime()) / 86_400_000));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestM = cand;
+    }
+  }
+  if (bestM >= 1 && bestDiff <= 3) {
+    if (bestM % 12 === 0) {
+      return { interval: bestM / 12, unit: 'year' };
+    }
+    return { interval: bestM, unit: 'month' };
+  }
+
+  return { interval: Math.min(3650, days), unit: 'day' };
+}
+
+export function previewFirstCycleProration(
+  purchasedAt: string,
+  billingAnchor: string,
+  interval: number,
+  unit: BillingUnit,
+  price: number,
+): {
+  prorated: boolean;
+  start: string;
+  end: string;
+  actualDays: number;
+  fullDays: number;
+  amount: number;
+} | null {
+  const start = parseISODateUTC(purchasedAt);
+  const anchor = parseISODateUTC(billingAnchor || purchasedAt);
+  if (!start || !anchor) return null;
+  const iv = Math.max(1, Math.floor(interval || 1));
+  const avgDays = unit === 'day' ? iv : unit === 'year' ? iv * 365.2425 : iv * 30.436875;
+  let k = Math.floor((start.getTime() - anchor.getTime()) / 86_400_000 / avgDays);
+  let b0 = addBillingCyclesUTC(anchor, iv, unit, k);
+  let b1 = addBillingCyclesUTC(anchor, iv, unit, k + 1);
+  while (b1.getTime() <= start.getTime()) {
+    k++;
+    b0 = b1;
+    b1 = addBillingCyclesUTC(anchor, iv, unit, k + 1);
+  }
+  while (b0.getTime() > start.getTime()) {
+    k--;
+    b1 = b0;
+    b0 = addBillingCyclesUTC(anchor, iv, unit, k);
+  }
+  const fullDays = Math.round((b1.getTime() - b0.getTime()) / 86_400_000);
+  const actualDays = Math.round((b1.getTime() - start.getTime()) / 86_400_000);
+  const prorated = b0.getTime() < start.getTime() && fullDays > 0 && actualDays > 0 && actualDays < fullDays;
+  const ratio = prorated ? actualDays / fullDays : 1;
+  return {
+    prorated,
+    start: formatISODateUTC(start),
+    end: formatISODateUTC(b1),
+    actualDays,
+    fullDays,
+    amount: Math.round(Math.max(0, price) * ratio * 100) / 100,
+  };
+}
 
 export const SORT_OPTIONS: { value: SortBy; label: string }[] = [
   { value: 'manual', label: '默认（手动）' },
@@ -395,5 +584,6 @@ export const CURRENCY_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'CNY', label: 'CNY ¥' },
   { value: 'USD', label: 'USD $' },
   { value: 'EUR', label: 'EUR €' },
+  { value: 'RUB', label: 'RUB ₽' },
 ];
 

@@ -25,6 +25,7 @@ type ItemListFilter struct {
 	CategoryID     *int64
 	Uncategorized  bool
 	ExactCategory  bool
+	PricingMode    string
 	Status         string
 	RetireReason   string
 	MinPrice       *float64
@@ -477,15 +478,21 @@ func (s *Service) GetItemDetail(ctx context.Context, userID, itemID int64, today
 	txRows := env.txByItem[itemID]
 	txViews := make([]TransactionView, 0, len(txRows))
 	for _, tx := range txRows {
-		txViews = append(txViews, toTransactionView(tx, displayCurrency, rates))
+		txViews = append(txViews, s.toTransactionView(tx, displayCurrency, today, rates))
+	}
+
+	billingRecords := env.billingRecordsByItem[itemID]
+	if billingRecords == nil {
+		billingRecords = []BillingRecordView{}
 	}
 
 	return ItemDetailResponse{
-		Item:         view,
-		Parent:       parentRef,
-		Children:     children,
-		Transactions: txViews,
-		Rates:        rates,
+		Item:           view,
+		Parent:         parentRef,
+		Children:       children,
+		Transactions:   txViews,
+		BillingRecords: billingRecords,
+		Rates:          rates,
 	}, nil
 }
 
@@ -558,8 +565,95 @@ func (s *Service) CreateItem(ctx context.Context, userID int64, in UpsertItemInp
 		usageCount = *in.UsageCount
 	}
 
+	billingInterval := int32(1)
+	if in.BillingInterval != nil {
+		if *in.BillingInterval <= 0 || *in.BillingInterval > 3650 {
+			return ItemView{}, httpx.BadRequest("账单周期间隔必须为 1~3650 之间的正整数")
+		}
+		billingInterval = *in.BillingInterval
+	}
+	billingUnit := "month"
+	if strings.TrimSpace(in.BillingUnit) != "" {
+		billingUnit, err = validateBillingUnit(in.BillingUnit)
+		if err != nil {
+			return ItemView{}, err
+		}
+	}
+	billingAnchorDate, err := parseOptionalDatePtr(in.BillingAnchorDate)
+	if err != nil {
+		return ItemView{}, httpx.BadRequest("账单日格式无效")
+	}
+	autoRenew := true
+	if in.AutoRenew != nil {
+		autoRenew = *in.AutoRenew
+	}
+	paidUntil, err := parseOptionalDatePtr(in.PaidUntil)
+	if err != nil {
+		return ItemView{}, httpx.BadRequest("到期日期格式无效")
+	}
+
+	if pricingMode == "recurring" {
+		if billingAnchorDate == nil {
+			anchorCopy := purchasedAt
+			billingAnchorDate = &anchorCopy
+		}
+		if !autoRenew {
+			if paidUntil == nil {
+				pu := defaultPaidUntil(purchasedAt, billingAnchorDate, billingInterval, billingUnit)
+				paidUntil = &pu
+			} else {
+				// Keep stored billing_interval/unit synced with the user-chosen paid_until span.
+				billingInterval, billingUnit = inferBillingCycle(purchasedAt, *paidUntil)
+			}
+		} else {
+			paidUntil = nil
+		}
+	} else {
+		billingAnchorDate = nil
+		paidUntil = nil
+	}
+
 	if err := s.validateItemRefs(ctx, userID, 0, in.ParentID, in.CategoryID, in.ChannelID, in.LocationID, in.TagIDs); err != nil {
 		return ItemView{}, err
+	}
+
+	// Validate initial transactions (for setup fees, agency fees, etc. entered during creation).
+	initialTxs := make([]sqlcgen.CreateTransactionParams, 0, len(in.InitialTransactions))
+	for _, rawTx := range in.InitialTransactions {
+		txType, err := validateTxType(rawTx.Type)
+		if err != nil {
+			return ItemView{}, err
+		}
+		if rawTx.Amount <= 0 {
+			return ItemView{}, httpx.BadRequest("初始附加收支金额必须大于 0")
+		}
+		txCur := currency
+		if strings.TrimSpace(rawTx.Currency) != "" {
+			txCur, err = validateCurrency(rawTx.Currency)
+			if err != nil {
+				return ItemView{}, err
+			}
+		}
+		txDate := purchasedAt
+		if strings.TrimSpace(rawTx.OccurredAt) != "" {
+			txDate, err = parseDate(rawTx.OccurredAt)
+			if err != nil {
+				return ItemView{}, httpx.BadRequest("附加收支发生日期格式无效")
+			}
+		}
+		incCost := txType == "expense"
+		if rawTx.IncludeInCost != nil {
+			incCost = *rawTx.IncludeInCost
+		}
+		initialTxs = append(initialTxs, sqlcgen.CreateTransactionParams{
+			UserID:        userID,
+			Type:          txType,
+			AmountCents:   floatToCents(rawTx.Amount),
+			Currency:      txCur,
+			OccurredAt:    txDate,
+			IncludeInCost: incCost,
+			Note:          strings.TrimSpace(rawTx.Note),
+		})
 	}
 
 	icon := strings.TrimSpace(in.Icon)
@@ -568,24 +662,29 @@ func (s *Service) CreateItem(ctx context.Context, userID int64, in UpsertItemInp
 	}
 
 	created, err := s.store.CreateItemWithTags(ctx, sqlcgen.CreateItemParams{
-		UserID:           userID,
-		ParentID:         in.ParentID,
-		CategoryID:       in.CategoryID,
-		ChannelID:        in.ChannelID,
-		LocationID:       in.LocationID,
-		Name:             name,
-		Icon:             icon,
-		ImageUrl:         strings.TrimSpace(in.ImageURL),
-		PriceCents:       floatToCents(in.Price),
-		Currency:         currency,
-		PurchasedAt:      purchasedAt,
-		PricingMode:      pricingMode,
-		Status:           status,
-		ExpectedRetireAt: expectedRetireAt,
-		WarrantyUntil:    warrantyUntil,
-		UsageCount:       usageCount,
-		Note:             strings.TrimSpace(in.Note),
-	}, dedupeIDs(in.TagIDs))
+		UserID:            userID,
+		ParentID:          in.ParentID,
+		CategoryID:        in.CategoryID,
+		ChannelID:         in.ChannelID,
+		LocationID:        in.LocationID,
+		Name:              name,
+		Icon:              icon,
+		ImageUrl:          strings.TrimSpace(in.ImageURL),
+		PriceCents:        floatToCents(in.Price),
+		Currency:          currency,
+		PurchasedAt:       purchasedAt,
+		PricingMode:       pricingMode,
+		Status:            status,
+		ExpectedRetireAt:  expectedRetireAt,
+		WarrantyUntil:     warrantyUntil,
+		UsageCount:        usageCount,
+		BillingInterval:   billingInterval,
+		BillingUnit:       billingUnit,
+		BillingAnchorDate: billingAnchorDate,
+		AutoRenew:         autoRenew,
+		PaidUntil:         paidUntil,
+		Note:              strings.TrimSpace(in.Note),
+	}, dedupeIDs(in.TagIDs), initialTxs)
 	if err != nil {
 		return ItemView{}, err
 	}
@@ -666,6 +765,62 @@ func (s *Service) UpdateItem(ctx context.Context, userID, itemID int64, in Upser
 		usageCount = *in.UsageCount
 	}
 
+	billingInterval := cur.BillingInterval
+	if billingInterval < 1 {
+		billingInterval = 1
+	}
+	if in.BillingInterval != nil {
+		if *in.BillingInterval <= 0 || *in.BillingInterval > 3650 {
+			return ItemView{}, httpx.BadRequest("账单周期间隔必须为 1~3650 之间的正整数")
+		}
+		billingInterval = *in.BillingInterval
+	}
+	billingUnit := cur.BillingUnit
+	if billingUnit == "" {
+		billingUnit = "month"
+	}
+	if strings.TrimSpace(in.BillingUnit) != "" {
+		billingUnit, err = validateBillingUnit(in.BillingUnit)
+		if err != nil {
+			return ItemView{}, err
+		}
+	}
+	billingAnchorDate := cur.BillingAnchorDate
+	if in.BillingAnchorDate != nil {
+		billingAnchorDate, err = parseOptionalDatePtr(in.BillingAnchorDate)
+		if err != nil {
+			return ItemView{}, httpx.BadRequest("账单日格式无效")
+		}
+	}
+	autoRenew := cur.AutoRenew
+	if in.AutoRenew != nil {
+		autoRenew = *in.AutoRenew
+	}
+	paidUntil := cur.PaidUntil
+	if in.PaidUntil != nil {
+		paidUntil, err = parseOptionalDatePtr(in.PaidUntil)
+		if err != nil {
+			return ItemView{}, httpx.BadRequest("到期日期格式无效")
+		}
+	}
+
+	if pricingMode == "recurring" {
+		if billingAnchorDate == nil {
+			anchorCopy := purchasedAt
+			billingAnchorDate = &anchorCopy
+		}
+		if !autoRenew {
+			if paidUntil == nil {
+				pu := defaultPaidUntil(purchasedAt, billingAnchorDate, billingInterval, billingUnit)
+				paidUntil = &pu
+			} else {
+				billingInterval, billingUnit = inferBillingCycle(purchasedAt, *paidUntil)
+			}
+		} else {
+			paidUntil = nil
+		}
+	}
+
 	if err := s.validateItemRefs(ctx, userID, itemID, in.ParentID, in.CategoryID, in.ChannelID, in.LocationID, in.TagIDs); err != nil {
 		return ItemView{}, err
 	}
@@ -684,26 +839,88 @@ func (s *Service) UpdateItem(ctx context.Context, userID, itemID int64, in Upser
 	}
 
 	_, err = s.store.UpdateItemWithTags(ctx, sqlcgen.UpdateItemParams{
-		UserID:           userID,
-		ID:               itemID,
-		ParentID:         in.ParentID,
-		CategoryID:       in.CategoryID,
-		ChannelID:        in.ChannelID,
-		LocationID:       in.LocationID,
-		Name:             name,
-		Icon:             icon,
-		ImageUrl:         strings.TrimSpace(in.ImageURL),
-		PriceCents:       floatToCents(in.Price),
-		Currency:         currency,
-		PurchasedAt:      purchasedAt,
-		PricingMode:      pricingMode,
-		Status:           status,
-		ExpectedRetireAt: expectedRetireAt,
-		WarrantyUntil:    warrantyUntil,
-		UsageCount:       usageCount,
-		Note:             strings.TrimSpace(in.Note),
+		UserID:            userID,
+		ID:                itemID,
+		ParentID:          in.ParentID,
+		CategoryID:        in.CategoryID,
+		ChannelID:         in.ChannelID,
+		LocationID:        in.LocationID,
+		Name:              name,
+		Icon:              icon,
+		ImageUrl:          strings.TrimSpace(in.ImageURL),
+		PriceCents:        floatToCents(in.Price),
+		Currency:          currency,
+		PurchasedAt:       purchasedAt,
+		PricingMode:       pricingMode,
+		Status:            status,
+		ExpectedRetireAt:  expectedRetireAt,
+		WarrantyUntil:     warrantyUntil,
+		UsageCount:        usageCount,
+		BillingInterval:   billingInterval,
+		BillingUnit:       billingUnit,
+		BillingAnchorDate: billingAnchorDate,
+		AutoRenew:         autoRenew,
+		PaidUntil:         paidUntil,
+		Note:              strings.TrimSpace(in.Note),
 	}, tagIDs)
 	if err != nil {
+		return ItemView{}, err
+	}
+
+	detail, err := s.GetItemDetail(ctx, userID, itemID, todayStr, "")
+	if err != nil {
+		return ItemView{}, err
+	}
+	return detail.Item, nil
+}
+
+func (s *Service) RenewItem(ctx context.Context, userID, itemID int64, in RenewItemInput, todayStr string) (ItemView, error) {
+	cur, err := s.store.GetItem(ctx, userID, itemID)
+	if err != nil {
+		return ItemView{}, err
+	}
+	if cur.PricingMode != "recurring" {
+		return ItemView{}, httpx.BadRequest("仅按周期计价物品支持续费操作")
+	}
+	if cur.Status == "retired" {
+		return ItemView{}, httpx.BadRequest("已退役物品请先撤销退役后再续费")
+	}
+	if cur.AutoRenew {
+		return ItemView{}, httpx.BadRequest("自动续费中的物品无需手动续费")
+	}
+	periods := in.Periods
+	if periods <= 0 {
+		periods = 1
+	}
+	if periods > 120 {
+		return ItemView{}, httpx.BadRequest("单次续费期数不能超过 120 期")
+	}
+	today, err := parseTodayDate(ctx, todayStr)
+	if err != nil {
+		return ItemView{}, err
+	}
+
+	interval := cur.BillingInterval
+	if interval < 1 {
+		interval = 1
+	}
+	unit := cur.BillingUnit
+	if unit == "" {
+		unit = "month"
+	}
+
+	base := defaultPaidUntil(cur.PurchasedAt, cur.BillingAnchorDate, interval, unit)
+	if cur.PaidUntil != nil {
+		base = truncateDate(*cur.PaidUntil)
+	}
+	var nextPaidUntil time.Time
+	if in.FromToday && base.Before(today) {
+		nextPaidUntil = addBillingCycles(today, interval, unit, int(periods))
+	} else {
+		nextPaidUntil = addBillingCycles(base, interval, unit, int(periods))
+	}
+
+	if _, err := s.store.UpdateItemPaidUntil(ctx, userID, itemID, &nextPaidUntil); err != nil {
 		return ItemView{}, err
 	}
 
@@ -895,7 +1112,11 @@ func (s *Service) CreateTransaction(ctx context.Context, userID, itemID int64, i
 		return TransactionView{}, err
 	}
 	rates := s.rates.GetRates(ctx, false)
-	return toTransactionView(row, settingsRow.DisplayCurrency, rates), nil
+	today, _ := parseTodayDate(ctx, todayStr)
+	if row.Currency != settingsRow.DisplayCurrency {
+		s.rates.EnsureHistoricalRates(ctx, []time.Time{row.OccurredAt}, today)
+	}
+	return s.toTransactionView(row, settingsRow.DisplayCurrency, today, rates), nil
 }
 
 func (s *Service) UpdateTransaction(ctx context.Context, userID, itemID, txID int64, in UpsertTransactionInput, todayStr string) (TransactionView, error) {
@@ -947,7 +1168,11 @@ func (s *Service) UpdateTransaction(ctx context.Context, userID, itemID, txID in
 		return TransactionView{}, err
 	}
 	rates := s.rates.GetRates(ctx, false)
-	return toTransactionView(row, settingsRow.DisplayCurrency, rates), nil
+	today, _ := parseTodayDate(ctx, todayStr)
+	if row.Currency != settingsRow.DisplayCurrency {
+		s.rates.EnsureHistoricalRates(ctx, []time.Time{row.OccurredAt}, today)
+	}
+	return s.toTransactionView(row, settingsRow.DisplayCurrency, today, rates), nil
 }
 
 func (s *Service) DeleteTransaction(ctx context.Context, userID, itemID, txID int64) error {
@@ -957,10 +1182,11 @@ func (s *Service) DeleteTransaction(ctx context.Context, userID, itemID, txID in
 // --- Internal workspace loader & calculation engine ---
 
 type workspaceSnapshot struct {
-	categories []sqlcgen.AssetsCategory
-	views      []ItemView
-	viewByID   map[int64]ItemView
-	txByItem   map[int64][]sqlcgen.AssetsTransaction
+	categories           []sqlcgen.AssetsCategory
+	views                []ItemView
+	viewByID             map[int64]ItemView
+	txByItem             map[int64][]sqlcgen.AssetsTransaction
+	billingRecordsByItem map[int64][]BillingRecordView
 }
 
 func (s *Service) loadUserWorkspace(
@@ -1032,14 +1258,61 @@ func (s *Service) loadUserWorkspace(
 		txByItem[tx.ItemID] = append(txByItem[tx.ItemID], tx)
 	}
 
+	// Pre-compute recurring schedules & collect all historical FX dates needed so
+	// we can backfill missing historical rates in at most ONE upstream HTTP call.
+	schedulesByItem := make(map[int64]recurringSchedule)
+	neededHistDates := make([]time.Time, 0, len(items)+len(txs))
+	for _, it := range items {
+		if it.PricingMode == "recurring" {
+			sched := buildRecurringSchedule(it, today)
+			schedulesByItem[it.ID] = sched
+			if it.Currency != displayCurrency {
+				for _, ch := range sched.Charges {
+					neededHistDates = append(neededHistDates, ch.Date)
+				}
+			}
+		} else if it.Currency != displayCurrency {
+			neededHistDates = append(neededHistDates, it.PurchasedAt)
+		}
+		if it.Status == "retired" && it.SoldPriceCents > 0 && it.SoldCurrency != displayCurrency {
+			if it.RetiredAt != nil {
+				neededHistDates = append(neededHistDates, *it.RetiredAt)
+			}
+		}
+	}
+	for _, tx := range txs {
+		if tx.Currency != displayCurrency {
+			neededHistDates = append(neededHistDates, tx.OccurredAt)
+		}
+	}
+	if len(neededHistDates) > 0 {
+		s.rates.EnsureHistoricalRates(ctx, neededHistDates, today)
+	}
+
 	// Build each ItemView's core metrics first.
 	views := make([]ItemView, 0, len(items))
 	viewIdxByID := make(map[int64]int, len(items))
+	billingRecordsByItem := make(map[int64][]BillingRecordView)
 
 	for _, it := range items {
-		v := buildItemView(it, displayCurrency, today, rates, catByID, chByID, locByID, itemNameByID, tagsByItem[it.ID], txByItem[it.ID])
+		v, bRecs := s.buildItemView(
+			it,
+			displayCurrency,
+			today,
+			rates,
+			schedulesByItem[it.ID],
+			catByID,
+			chByID,
+			locByID,
+			itemNameByID,
+			tagsByItem[it.ID],
+			txByItem[it.ID],
+		)
 		viewIdxByID[it.ID] = len(views)
 		views = append(views, v)
+		if len(bRecs) > 0 {
+			billingRecordsByItem[it.ID] = bRecs
+		}
 	}
 
 	// Aggregate direct children counts & investments onto parent items.
@@ -1058,37 +1331,47 @@ func (s *Service) loadUserWorkspace(
 	}
 
 	return &workspaceSnapshot{
-		categories: categories,
-		views:      views,
-		viewByID:   viewByID,
-		txByItem:   txByItem,
+		categories:           categories,
+		views:                views,
+		viewByID:             viewByID,
+		txByItem:             txByItem,
+		billingRecordsByItem: billingRecordsByItem,
 	}, nil
 }
 
-func buildItemView(
+func (s *Service) buildItemView(
 	it sqlcgen.AssetsItem,
 	displayCurrency string,
 	today time.Time,
 	rates ExchangeRatesView,
+	sched recurringSchedule,
 	catByID map[int64]sqlcgen.AssetsCategory,
 	chByID map[int64]string,
 	locByID map[int64]string,
 	itemNameByID map[int64]string,
 	tags []TagView,
 	txs []sqlcgen.AssetsTransaction,
-) ItemView {
+) (ItemView, []BillingRecordView) {
 	if tags == nil {
 		tags = []TagView{}
 	}
 
+	startDate := truncateDate(it.PurchasedAt)
 	price := centsToFloat(it.PriceCents)
-	convertedPrice := ConvertAmount(price, it.Currency, displayCurrency, rates)
 	soldPrice := centsToFloat(it.SoldPriceCents)
-	convertedSold := ConvertAmount(soldPrice, it.SoldCurrency, displayCurrency, rates)
+
+	var convertedSold float64
+	if it.Status == "retired" && soldPrice > 0 {
+		soldDate := today
+		if it.RetiredAt != nil {
+			soldDate = truncateDate(*it.RetiredAt)
+		}
+		convertedSold, _, _ = s.rates.ConvertAmountOnDate(soldPrice, it.SoldCurrency, displayCurrency, soldDate, today, rates)
+	}
 
 	var extraExpense, extraIncome float64
 	for _, tx := range txs {
-		amt := ConvertAmount(centsToFloat(tx.AmountCents), tx.Currency, displayCurrency, rates)
+		amt, _, _ := s.rates.ConvertAmountOnDate(centsToFloat(tx.AmountCents), tx.Currency, displayCurrency, tx.OccurredAt, today, rates)
 		switch tx.Type {
 		case "expense":
 			if tx.IncludeInCost {
@@ -1099,15 +1382,7 @@ func buildItemView(
 		}
 	}
 
-	totalInvested := convertedPrice + extraExpense
-	totalRecovered := extraIncome
-	if it.Status == "retired" {
-		totalRecovered += convertedSold
-	}
-	netSpent := totalInvested - totalRecovered
-
 	// Holding days (inclusive of purchase day, minimum 1; frozen at retired_at if retired).
-	startDate := truncateDate(it.PurchasedAt)
 	endDate := today
 	if it.Status == "retired" && it.RetiredAt != nil {
 		endDate = truncateDate(*it.RetiredAt)
@@ -1117,13 +1392,95 @@ func buildItemView(
 		holdingDays = 1
 	}
 
-	var dailyCost *float64
+	var convertedPrice float64
+	var recurringPriceConverted float64
+	var baseInvested float64
+	var billingRecords []BillingRecordView
+
+	billingInterval := it.BillingInterval
+	if billingInterval < 1 {
+		billingInterval = 1
+	}
+	billingUnit := it.BillingUnit
+	if billingUnit == "" {
+		billingUnit = "month"
+	}
+
+	var nextBillingStr *string
+	var billingDaysLeft *int
+	billingStatus := "none"
+	billingCycles := 0
+
+	if it.PricingMode == "recurring" {
+		// Current per-cycle price converted at live rate (for ongoing rate & display).
+		convertedPrice = ConvertAmount(price, it.Currency, displayCurrency, rates)
+		recurringPriceConverted = round2(convertedPrice)
+		billingCycles = len(sched.Charges)
+		billingStatus = sched.BillingStatus
+		billingDaysLeft = sched.BillingDaysLeft
+		nextBillingStr = formatOptionalDate(sched.NextBillingDate)
+
+		billingRecords = make([]BillingRecordView, 0, len(sched.Charges))
+		for _, ch := range sched.Charges {
+			conv, unitRate, rateDate := s.rates.ConvertAmountOnDate(ch.OriginalAmount, it.Currency, displayCurrency, ch.Date, today, rates)
+			baseInvested += conv
+			billingRecords = append(billingRecords, BillingRecordView{
+				Date:            ch.Date.Format(dateLayout),
+				PeriodStart:     ch.PeriodStart.Format(dateLayout),
+				PeriodEnd:       ch.PeriodEnd.Format(dateLayout),
+				Prorated:        ch.Prorated,
+				Ratio:           math.Round(ch.Ratio*10000) / 10000,
+				OriginalAmount:  round2(ch.OriginalAmount),
+				Currency:        it.Currency,
+				ConvertedAmount: round2(conv),
+				DisplayCurrency: displayCurrency,
+				ExchangeRate:    math.Round(unitRate*10000) / 10000,
+				RateDate:        rateDate,
+			})
+		}
+		// Present newest billing period first in detail view.
+		for i, j := 0, len(billingRecords)-1; i < j; i, j = i+1, j-1 {
+			billingRecords[i], billingRecords[j] = billingRecords[j], billingRecords[i]
+		}
+	} else {
+		// Non-recurring: convert original purchase price using purchase date historical FX rate.
+		convertedPrice, _, _ = s.rates.ConvertAmountOnDate(price, it.Currency, displayCurrency, startDate, today, rates)
+		baseInvested = convertedPrice
+	}
+
+	totalInvested := baseInvested + extraExpense
+	totalRecovered := extraIncome + convertedSold
+	netSpent := totalInvested - totalRecovered
+
+	var dailyCost, monthlyCost, yearlyCost *float64
 	var usageCost *float64
 	effectiveNet := math.Max(0, netSpent)
 	switch it.PricingMode {
 	case "time":
-		dc := round2(effectiveNet / float64(holdingDays))
+		rawDaily := effectiveNet / float64(holdingDays)
+		dc := round2(rawDaily)
+		mc := round2(rawDaily * 30)
+		yc := round2(rawDaily * 365)
 		dailyCost = &dc
+		monthlyCost = &mc
+		yearlyCost = &yc
+	case "recurring":
+		if sched.IsOngoing {
+			var rawDaily, rawMonthly, rawYearly float64
+			if it.AutoRenew {
+				rawDaily, rawMonthly, rawYearly = computeRecurringPeriodRates(convertedPrice, billingInterval, billingUnit)
+			} else if sched.EffectivePaidTo != nil {
+				rawDaily, rawMonthly, rawYearly = computeFixedTermRates(convertedPrice, startDate, *sched.EffectivePaidTo)
+			} else {
+				rawDaily, rawMonthly, rawYearly = computeRecurringPeriodRates(convertedPrice, billingInterval, billingUnit)
+			}
+			dc := round2(rawDaily)
+			mc := round2(rawMonthly)
+			yc := round2(rawYearly)
+			dailyCost = &dc
+			monthlyCost = &mc
+			yearlyCost = &yc
+		}
 	case "usage":
 		denom := float64(it.UsageCount)
 		if denom < 1 {
@@ -1133,11 +1490,11 @@ func buildItemView(
 		usageCost = &uc
 	}
 
-	// Warranty countdown
+	// Warranty countdown (only applicable to non-recurring items)
 	warrantyStatus := "none"
 	var warrantyDaysLeft *int
 	var warrantyStr *string
-	if it.WarrantyUntil != nil {
+	if it.PricingMode != "recurring" && it.WarrantyUntil != nil {
 		wDate := truncateDate(*it.WarrantyUntil)
 		s := wDate.Format(dateLayout)
 		warrantyStr = &s
@@ -1178,49 +1535,61 @@ func buildItemView(
 	}
 
 	return ItemView{
-		ID:               it.ID,
-		ParentID:         it.ParentID,
-		ParentName:       parentName,
-		CategoryID:       it.CategoryID,
-		CategoryName:     categoryName,
-		ChannelID:        it.ChannelID,
-		ChannelName:      channelName,
-		LocationID:       it.LocationID,
-		LocationName:     locationName,
-		Name:             it.Name,
-		Icon:             it.Icon,
-		ImageURL:         it.ImageUrl,
-		Price:            price,
-		Currency:         it.Currency,
-		ConvertedPrice:   round2(convertedPrice),
-		DisplayCurrency:  displayCurrency,
-		PurchasedAt:      startDate.Format(dateLayout),
-		PricingMode:      it.PricingMode,
-		Status:           it.Status,
-		ExpectedRetireAt: formatOptionalDate(it.ExpectedRetireAt),
-		WarrantyUntil:    warrantyStr,
-		WarrantyDaysLeft: warrantyDaysLeft,
-		WarrantyStatus:   warrantyStatus,
-		UsageCount:       it.UsageCount,
-		RetiredAt:        formatOptionalDate(it.RetiredAt),
-		RetireReason:     it.RetireReason,
-		SoldPrice:        soldPrice,
-		SoldCurrency:     it.SoldCurrency,
-		RetireNote:       it.RetireNote,
-		Note:             it.Note,
-		SortOrder:        it.SortOrder,
-		Tags:             tags,
-		HoldingDays:      holdingDays,
-		ExtraExpense:     round2(extraExpense),
-		ExtraIncome:      round2(extraIncome),
-		TotalInvested:    round2(totalInvested),
-		TotalRecovered:   round2(totalRecovered),
-		NetSpent:         round2(netSpent),
-		DailyCost:        dailyCost,
-		UsageCost:        usageCost,
-		CreatedAt:        it.CreatedAt,
-		UpdatedAt:        it.UpdatedAt,
-	}
+		ID:                      it.ID,
+		ParentID:                it.ParentID,
+		ParentName:              parentName,
+		CategoryID:              it.CategoryID,
+		CategoryName:            categoryName,
+		ChannelID:               it.ChannelID,
+		ChannelName:             channelName,
+		LocationID:              it.LocationID,
+		LocationName:            locationName,
+		Name:                    it.Name,
+		Icon:                    it.Icon,
+		ImageURL:                it.ImageUrl,
+		Price:                   price,
+		Currency:                it.Currency,
+		ConvertedPrice:          round2(convertedPrice),
+		DisplayCurrency:         displayCurrency,
+		PurchasedAt:             startDate.Format(dateLayout),
+		PricingMode:             it.PricingMode,
+		Status:                  it.Status,
+		ExpectedRetireAt:        formatOptionalDate(it.ExpectedRetireAt),
+		WarrantyUntil:           warrantyStr,
+		WarrantyDaysLeft:        warrantyDaysLeft,
+		WarrantyStatus:          warrantyStatus,
+		UsageCount:              it.UsageCount,
+		BillingInterval:         billingInterval,
+		BillingUnit:             billingUnit,
+		BillingAnchorDate:       formatOptionalDate(it.BillingAnchorDate),
+		AutoRenew:               it.AutoRenew,
+		PaidUntil:               formatOptionalDate(sched.EffectivePaidTo),
+		NextBillingDate:         nextBillingStr,
+		BillingDaysLeft:         billingDaysLeft,
+		BillingStatus:           billingStatus,
+		BillingCycles:           billingCycles,
+		RecurringPriceConverted: recurringPriceConverted,
+		RetiredAt:               formatOptionalDate(it.RetiredAt),
+		RetireReason:            it.RetireReason,
+		SoldPrice:               soldPrice,
+		SoldCurrency:            it.SoldCurrency,
+		RetireNote:              it.RetireNote,
+		Note:                    it.Note,
+		SortOrder:               it.SortOrder,
+		Tags:                    tags,
+		HoldingDays:             holdingDays,
+		ExtraExpense:            round2(extraExpense),
+		ExtraIncome:             round2(extraIncome),
+		TotalInvested:           round2(totalInvested),
+		TotalRecovered:          round2(totalRecovered),
+		NetSpent:                round2(netSpent),
+		DailyCost:               dailyCost,
+		MonthlyCost:             monthlyCost,
+		YearlyCost:              yearlyCost,
+		UsageCost:               usageCost,
+		CreatedAt:               it.CreatedAt,
+		UpdatedAt:               it.UpdatedAt,
+	}, billingRecords
 }
 
 func matchesFilter(
@@ -1260,6 +1629,9 @@ func matchesFilter(
 		}
 	}
 
+	if f.PricingMode != "" && v.PricingMode != f.PricingMode {
+		return false
+	}
 	if f.Status != "" && v.Status != f.Status {
 		return false
 	}
@@ -1313,8 +1685,29 @@ func matchesFilter(
 		return false
 	}
 
-	if f.WarrantyStatus != "" && v.WarrantyStatus != f.WarrantyStatus {
-		return false
+	if f.WarrantyStatus != "" {
+		switch f.WarrantyStatus {
+		case "expiring_soon":
+			if v.WarrantyStatus != "expiring_soon" && v.BillingStatus != "renewing_soon" && v.BillingStatus != "expiring_soon" {
+				return false
+			}
+		case "expired":
+			if v.WarrantyStatus != "expired" && v.BillingStatus != "expired" {
+				return false
+			}
+		case "active":
+			if v.WarrantyStatus != "active" && v.BillingStatus != "active" {
+				return false
+			}
+		case "none":
+			if v.WarrantyStatus != "none" || v.BillingStatus != "none" {
+				return false
+			}
+		default:
+			if v.WarrantyStatus != f.WarrantyStatus {
+				return false
+			}
+		}
 	}
 
 	if len(f.TagIDs) > 0 {
@@ -1347,13 +1740,13 @@ func matchesFilter(
 
 func computeSummary(items []ItemView, displayCurrency string, excludeRetired bool) SummaryView {
 	s := SummaryView{DisplayCurrency: displayCurrency}
-	var totalInvested, totalRecovered, totalDaily float64
+	var totalAsset, totalInvested, totalRecovered, totalDaily, totalMonthly, totalYearly float64
 
 	for _, it := range items {
 		if it.Status != "retired" {
-			if it.WarrantyStatus == "expiring_soon" {
+			if it.WarrantyStatus == "expiring_soon" || it.BillingStatus == "renewing_soon" || it.BillingStatus == "expiring_soon" {
 				s.WarrantyExpiringCount++
-			} else if it.WarrantyStatus == "expired" {
+			} else if it.WarrantyStatus == "expired" || it.BillingStatus == "expired" {
 				s.WarrantyExpiredCount++
 			}
 		}
@@ -1361,20 +1754,33 @@ func computeSummary(items []ItemView, displayCurrency string, excludeRetired boo
 			continue
 		}
 		s.TotalCount++
+		if it.PricingMode != "recurring" {
+			totalAsset += it.TotalInvested
+		}
 		totalInvested += it.TotalInvested
 		totalRecovered += it.TotalRecovered
-		if it.PricingMode == "time" && it.DailyCost != nil {
+		if it.DailyCost != nil {
 			totalDaily += *it.DailyCost
+		}
+		if it.MonthlyCost != nil {
+			totalMonthly += *it.MonthlyCost
+		} else if it.DailyCost != nil {
+			totalMonthly += *it.DailyCost * 30
+		}
+		if it.YearlyCost != nil {
+			totalYearly += *it.YearlyCost
+		} else if it.DailyCost != nil {
+			totalYearly += *it.DailyCost * 365
 		}
 	}
 
-	s.TotalAsset = round2(totalInvested)
+	s.TotalAsset = round2(totalAsset)
 	s.TotalInvested = round2(totalInvested)
 	s.TotalRecovered = round2(totalRecovered)
 	s.NetSpent = round2(totalInvested - totalRecovered)
 	s.TotalDailyCost = round2(totalDaily)
-	s.TotalMonthlyCost = round2(totalDaily * 30)
-	s.TotalYearlyCost = round2(totalDaily * 365)
+	s.TotalMonthlyCost = round2(totalMonthly)
+	s.TotalYearlyCost = round2(totalYearly)
 	return s
 }
 
@@ -1470,7 +1876,14 @@ func sortItems(items []ItemView, sortBy, sortDir string) {
 		case "expected_retire_at":
 			cmp = compareOptionalDate(a.ExpectedRetireAt, b.ExpectedRetireAt)
 		case "warranty_until":
-			cmp = compareOptionalDate(a.WarrantyUntil, b.WarrantyUntil)
+			da, db := a.WarrantyUntil, b.WarrantyUntil
+			if a.PricingMode == "recurring" {
+				da = a.NextBillingDate
+			}
+			if b.PricingMode == "recurring" {
+				db = b.NextBillingDate
+			}
+			cmp = compareOptionalDate(da, db)
 		case "status_priority":
 			cmp = cmpInt(statusRank(a.Status), statusRank(b.Status))
 			if desc {
@@ -1562,19 +1975,28 @@ func (s *Service) validateItemRefs(
 func validateCurrency(raw string) (string, error) {
 	c := strings.ToUpper(strings.TrimSpace(raw))
 	switch c {
-	case "CNY", "USD", "EUR":
+	case "CNY", "USD", "EUR", "RUB":
 		return c, nil
 	default:
-		return "", httpx.BadRequest("仅支持 CNY / USD / EUR 币种")
+		return "", httpx.BadRequest("仅支持 CNY / USD / EUR / RUB 币种")
 	}
 }
 
 func validatePricingMode(raw string) (string, error) {
 	switch strings.TrimSpace(raw) {
-	case "time", "usage", "none":
+	case "time", "usage", "none", "recurring":
 		return strings.TrimSpace(raw), nil
 	default:
 		return "", httpx.BadRequest("无效的计价方式")
+	}
+}
+
+func validateBillingUnit(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "day", "month", "year":
+		return strings.TrimSpace(raw), nil
+	default:
+		return "", httpx.BadRequest("账单周期单位必须是 day / month / year")
 	}
 }
 
@@ -1720,15 +2142,18 @@ func toLocationView(r sqlcgen.AssetsLocation) LocationView {
 	return LocationView{ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt}
 }
 
-func toTransactionView(r sqlcgen.AssetsTransaction, displayCurrency string, rates ExchangeRatesView) TransactionView {
+func (s *Service) toTransactionView(r sqlcgen.AssetsTransaction, displayCurrency string, today time.Time, rates ExchangeRatesView) TransactionView {
 	amt := centsToFloat(r.AmountCents)
+	conv, unitRate, rateDate := s.rates.ConvertAmountOnDate(amt, r.Currency, displayCurrency, r.OccurredAt, today, rates)
 	return TransactionView{
 		ID:              r.ID,
 		ItemID:          r.ItemID,
 		Type:            r.Type,
 		Amount:          amt,
 		Currency:        r.Currency,
-		ConvertedAmount: round2(ConvertAmount(amt, r.Currency, displayCurrency, rates)),
+		ConvertedAmount: round2(conv),
+		ExchangeRate:    math.Round(unitRate*10000) / 10000,
+		RateDate:        rateDate,
 		OccurredAt:      truncateDate(r.OccurredAt).Format(dateLayout),
 		IncludeInCost:   r.IncludeInCost,
 		Note:            r.Note,

@@ -122,7 +122,7 @@ export function CalendarPopover({
     const viewportW = window.innerWidth;
     const viewportH = window.innerHeight;
     const popWidth = Math.min(312, viewportW - 16);
-    const popHeight = 356;
+    const popHeight = 368;
     const spaceBelow = viewportH - rect.bottom - gap - 10;
     const spaceAbove = rect.top - gap - 10;
     const openUpward = spaceBelow < popHeight && spaceAbove > spaceBelow;
@@ -365,7 +365,9 @@ export function SolarCalendarBody({
         sub: getDaySub ? getDaySub(viewYear, viewMonth, d) : null,
       });
     }
-    const trailing = (7 - (list.length % 7)) % 7;
+    // Always pad to 42 cells (6 fixed rows x 7 columns) so popover height and
+    // month-navigation buttons never jump vertically when stepping across months.
+    const trailing = 42 - list.length;
     for (let d = 1; d <= trailing; d++) {
       list.push({
         year: nextY,
@@ -379,10 +381,13 @@ export function SolarCalendarBody({
     return list;
   }, [viewMode, viewYear, viewMonth, getDaySub]);
 
+  const hasSub = Boolean(getDaySub);
+  const bodyHeightClass = hasSub ? 'h-[296px]' : 'h-[234px]';
+
   if (viewMode === 'months') {
     return (
-      <div className="pt-2.5 pb-1">
-        <div className="grid grid-cols-3 gap-1.5">
+      <div className={`${bodyHeightClass} flex flex-col justify-between pt-2.5 pb-1`}>
+        <div className="grid grid-cols-3 gap-1.5 my-auto">
           {Array.from({ length: 12 }, (_, idx) => {
             const m = idx + 1;
             const active = viewMonth === m;
@@ -400,17 +405,15 @@ export function SolarCalendarBody({
             );
           })}
         </div>
-        <div className="mt-2 text-center text-[11px] text-zinc-400">
+        <div className="text-center text-[11px] text-zinc-400">
           点击上方年份可直接输入跳转
         </div>
       </div>
     );
   }
 
-  const hasSub = Boolean(getDaySub);
-
   return (
-    <div className="pt-2">
+    <div className={`${bodyHeightClass} pt-2`}>
       <div className="grid grid-cols-7 text-center text-[11px] font-medium text-zinc-400 pb-1">
         {WEEKDAYS_MON_FIRST.map((w) => (
           <div key={w} className="py-1">
@@ -437,8 +440,8 @@ export function SolarCalendarBody({
               type="button"
               disabled={disabled}
               onClick={() => onSelectDay({ year: cell.year, month: cell.month, day: cell.day })}
-              className={`rounded-lg text-center transition-colors ${
-                hasSub ? 'py-1' : 'py-1.5'
+              className={`flex flex-col items-center justify-center rounded-lg text-center transition-colors ${
+                hasSub ? 'h-[42px]' : 'h-8'
               } ${
                 disabled
                   ? 'text-zinc-200 cursor-not-allowed'

@@ -12,6 +12,8 @@ import { useIsTouchDevice } from '@/core/responsive';
 import { renderDragOverlay, useLiveReorder } from '@/core/useLiveReorder';
 import {
   RETIRE_REASON_LABELS,
+  formatBillingCycleShort,
+  formatBillingLabel,
   formatMoney,
   formatMoneyExact,
   formatWarrantyLabel,
@@ -37,6 +39,28 @@ interface CommonViewProps {
 }
 
 function StatusBadge({ item }: { item: AssetItem }) {
+  if (item.pricing_mode === 'recurring') {
+    if (item.status === 'retired') {
+      const reason = item.retire_reason
+        ? RETIRE_REASON_LABELS[item.retire_reason as RetireReason]
+        : '';
+      return (
+        <span className="yd-badge yd-badge-neutral">
+          已退订{reason ? ` · ${reason}` : ''}
+        </span>
+      );
+    }
+    if (item.billing_status === 'upcoming') {
+      return <span className="yd-badge yd-badge-neutral">待生效</span>;
+    }
+    if (item.billing_status === 'expired') {
+      return null;
+    }
+    if (item.status === 'favorite') {
+      return <span className="yd-badge yd-badge-amber">收藏</span>;
+    }
+    return <span className="yd-badge yd-badge-emerald">订阅中</span>;
+  }
   if (item.status === 'retired') {
     const reason = item.retire_reason
       ? RETIRE_REASON_LABELS[item.retire_reason as RetireReason]
@@ -54,14 +78,19 @@ function StatusBadge({ item }: { item: AssetItem }) {
 }
 
 function WarrantyBadge({ item }: { item: AssetItem }) {
-  const info = formatWarrantyLabel(item.warranty_status, item.warranty_days_left);
+  const info =
+    item.pricing_mode === 'recurring'
+      ? formatBillingLabel(item.billing_status, item.auto_renew, item.billing_days_left)
+      : formatWarrantyLabel(item.warranty_status, item.warranty_days_left);
   if (!info) return null;
   const cls =
     info.tone === 'red'
       ? 'yd-badge-red'
       : info.tone === 'amber'
         ? 'yd-badge-amber'
-        : 'yd-badge-emerald';
+        : info.tone === 'neutral'
+          ? 'yd-badge-neutral'
+          : 'yd-badge-emerald';
   return <span className={`yd-badge ${cls}`}>{info.text}</span>;
 }
 
@@ -74,12 +103,21 @@ function CostTag({
   currency: Currency;
   hideAmounts: boolean;
 }) {
-  if (item.pricing_mode === 'time' && item.daily_cost !== undefined) {
+  if ((item.pricing_mode === 'time' || item.pricing_mode === 'recurring') && item.daily_cost !== undefined) {
     return (
       <span className="font-mono text-xs font-medium text-sky-600">
         {formatMoneyExact(item.daily_cost, currency, hideAmounts)}/天
       </span>
     );
+  }
+  if (item.pricing_mode === 'recurring') {
+    if (item.status === 'retired') {
+      return <span className="text-xs text-zinc-400">已退订</span>;
+    }
+    if (item.billing_status === 'expired') {
+      return <span className="text-xs font-medium text-red-500">已到期</span>;
+    }
+    return <span className="text-xs text-zinc-400">待生效</span>;
   }
   if (item.pricing_mode === 'usage' && item.usage_cost !== undefined) {
     return (
@@ -188,19 +226,66 @@ export function ItemCardView({
         {/* Price & Cost Row */}
         <div className="flex items-end justify-between gap-2 rounded-lg bg-[#f8fafc] px-3 py-2">
           <div>
-            <div className="font-mono text-base font-semibold text-zinc-900">
-              {formatMoney(item.total_invested, currency, hideAmounts)}
-            </div>
-            {item.currency !== currency && (
-              <div className="font-mono text-[11px] text-zinc-400">
-                原价 {formatMoney(item.price, item.currency, hideAmounts)}
-              </div>
+            {item.pricing_mode === 'recurring' ? (
+              <>
+                <div className="font-mono text-base font-semibold text-zinc-900">
+                  {formatMoney(
+                    item.auto_renew ? item.recurring_price_converted : item.total_invested,
+                    currency,
+                    hideAmounts,
+                  )}
+                  {item.auto_renew && (
+                    <span className="text-xs font-normal text-zinc-500">
+                      /{formatBillingCycleShort(item.billing_interval, item.billing_unit)}
+                    </span>
+                  )}
+                </div>
+                <div className="font-mono text-[11px] text-zinc-400">
+                  {item.auto_renew ? (
+                    <>
+                      {item.currency !== currency && (
+                        <span>
+                          {formatMoney(item.price, item.currency, hideAmounts)} ·{' '}
+                        </span>
+                      )}
+                      累计 {formatMoney(item.total_invested, currency, hideAmounts)}
+                    </>
+                  ) : (
+                    <>
+                      {item.currency !== currency && (
+                        <span>
+                          原价 {formatMoney(item.price, item.currency, hideAmounts)}
+                          {item.paid_until ? ' · ' : ''}
+                        </span>
+                      )}
+                      {item.paid_until && <span>至 {item.paid_until}</span>}
+                    </>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="font-mono text-base font-semibold text-zinc-900">
+                  {formatMoney(item.total_invested, currency, hideAmounts)}
+                </div>
+                {item.currency !== currency && (
+                  <div className="font-mono text-[11px] text-zinc-400">
+                    原价 {formatMoney(item.price, item.currency, hideAmounts)}
+                  </div>
+                )}
+              </>
             )}
           </div>
           <div className="text-right">
             <CostTag item={item} currency={currency} hideAmounts={hideAmounts} />
             <div className="mt-0.5 text-[11px] text-zinc-400">
-              持有 {item.holding_days} 天
+              {item.pricing_mode === 'recurring'
+                ? item.auto_renew
+                  ? item.billing_cycles > 0
+                    ? `已计 ${item.billing_cycles} 期`
+                    : '尚未计费'
+                  : `起订 ${item.purchased_at}`
+                : `持有 ${item.holding_days} 天`}
             </div>
           </div>
         </div>
@@ -232,7 +317,7 @@ export function ItemCardView({
             )}
           </div>
 
-          {!batchMode && item.pricing_mode !== 'time' && (
+          {!batchMode && item.pricing_mode === 'usage' && (
             <Tooltip content="记录使用次数 +1" disabled={isOverlay || reorder.isDragging}>
               <button
                 type="button"
@@ -313,7 +398,7 @@ export function ItemListView({
 }: CommonViewProps) {
   const isTouch = useIsTouchDevice();
   const canDrag = draggable && !isTouch;
-  const showUsageColumn = items.some((it) => it.pricing_mode !== 'time');
+  const showUsageColumn = items.some((it) => it.pricing_mode === 'usage');
 
   const reorder = useLiveReorder({
     items,
@@ -331,9 +416,9 @@ export function ItemListView({
               {(batchMode || canDrag) && <th className="w-10 px-3 py-2.5" />}
               <th className="px-3 py-2.5 whitespace-nowrap">物品</th>
               <th className="px-3 py-2.5 whitespace-nowrap">分类 / 标签</th>
-              <th className="px-3 py-2.5 text-right whitespace-nowrap">总投入</th>
+              <th className="px-3 py-2.5 text-right whitespace-nowrap">总投入 / 周期价</th>
               <th className="px-3 py-2.5 text-right whitespace-nowrap">均价 / 持有</th>
-              <th className="px-3 py-2.5 whitespace-nowrap">状态 / 保修</th>
+              <th className="px-3 py-2.5 whitespace-nowrap">状态 / 到期</th>
               {showUsageColumn && <th className="px-3 py-2.5 text-right whitespace-nowrap">使用次数</th>}
             </tr>
           </thead>
@@ -425,20 +510,53 @@ export function ItemListView({
                     )}
                   </td>
                   <td className="px-3 py-2.5 text-right font-mono">
-                    <div className="font-medium text-zinc-800">
-                      {formatMoney(item.total_invested, currency, hideAmounts)}
-                    </div>
-                    {item.currency !== currency && (
-                      <div className="text-[11px] text-zinc-400">
-                        {formatMoney(item.price, item.currency, hideAmounts)}
-                      </div>
+                    {item.pricing_mode === 'recurring' ? (
+                      item.auto_renew ? (
+                        <>
+                          <div className="font-medium text-zinc-800">
+                            {formatMoney(item.recurring_price_converted, currency, hideAmounts)}
+                            <span className="text-[11px] font-normal text-zinc-500">
+                              /{formatBillingCycleShort(item.billing_interval, item.billing_unit)}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            累计 {formatMoney(item.total_invested, currency, hideAmounts)}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="font-medium text-zinc-800">
+                            {formatMoney(item.total_invested, currency, hideAmounts)}
+                          </div>
+                          {item.paid_until && (
+                            <div className="text-[11px] text-zinc-400">至 {item.paid_until}</div>
+                          )}
+                        </>
+                      )
+                    ) : (
+                      <>
+                        <div className="font-medium text-zinc-800">
+                          {formatMoney(item.total_invested, currency, hideAmounts)}
+                        </div>
+                        {item.currency !== currency && (
+                          <div className="text-[11px] text-zinc-400">
+                            {formatMoney(item.price, item.currency, hideAmounts)}
+                          </div>
+                        )}
+                      </>
                     )}
                   </td>
                   <td className="px-3 py-2.5 text-right">
                     <div>
                       <CostTag item={item} currency={currency} hideAmounts={hideAmounts} />
                     </div>
-                    <div className="text-[11px] text-zinc-400">{item.holding_days} 天</div>
+                    <div className="text-[11px] text-zinc-400">
+                      {item.pricing_mode === 'recurring'
+                        ? item.auto_renew
+                          ? `已计 ${item.billing_cycles} 期`
+                          : `${item.holding_days} 天`
+                        : `${item.holding_days} 天`}
+                    </div>
                   </td>
                   <td className="px-3 py-2.5">
                     <div className="flex flex-wrap gap-1">
@@ -448,7 +566,7 @@ export function ItemListView({
                   </td>
                   {showUsageColumn && (
                     <td className="px-3 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
-                      {item.pricing_mode !== 'time' ? (
+                      {item.pricing_mode === 'usage' ? (
                         <Tooltip content="记录使用次数 +1" disabled={reorder.isDragging}>
                           <button
                             type="button"

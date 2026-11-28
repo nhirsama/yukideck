@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
+  CalendarClock,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -15,32 +18,43 @@ import {
 } from 'lucide-react';
 import { LoadingState } from '@/components/LoadingState';
 import { DatePicker } from '@/components/DatePicker';
+import { InfoTooltip } from '@/components/InfoTooltip';
 import { Select } from '@/components/Select';
 import { Tooltip } from '@/components/Tooltip';
 import {
+  BILLING_UNIT_LABELS,
   CURRENCY_OPTIONS,
   PRICING_MODE_LABELS,
   RETIRE_REASON_LABELS,
+  addBillingCycleISO,
   assetsApi,
   buildCategorySelectOptions,
   currencySymbol,
   formatMoney,
   getLocalTodayString,
+  inferBillingCycleFromDates,
+  previewFirstCycleProration,
   type AssetCategory,
   type AssetChannel,
   type AssetItem,
   type AssetLocation,
   type AssetTag,
+  type BillingUnit,
   type Currency,
   type ItemStatus,
   type PricingMode,
   type RetireItemInput,
   type RetireReason,
   type UpsertItemInput,
+  type UpsertTransactionInput,
 } from '../api';
 import { AssetIcon, AssetVisual, IconPicker } from './IconPicker';
 
 const PRICING_MODE_OPTIONS = (Object.entries(PRICING_MODE_LABELS) as [PricingMode, string][]).map(
+  ([value, label]) => ({ value, label }),
+);
+
+const BILLING_UNIT_OPTIONS = (Object.entries(BILLING_UNIT_LABELS) as [BillingUnit, string][]).map(
   ([value, label]) => ({ value, label }),
 );
 
@@ -52,6 +66,179 @@ const TX_TYPE_OPTIONS = [
   { value: 'expense', label: '附加支出' },
   { value: 'income', label: '附加收入' },
 ];
+
+// ============================================================================
+// 0. SuggestInput (Single text input with click/focus dropdown suggestions)
+// ============================================================================
+
+function SuggestInput({
+  value,
+  onChange,
+  suggestions,
+  placeholder,
+  ariaLabel,
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  suggestions: string[];
+  placeholder: string;
+  ariaLabel: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState<{ left: number; width: number; top?: number; bottom?: number } | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const filtered = useMemo(() => {
+    const q = value.trim().toLowerCase();
+    if (!q) return suggestions;
+    return suggestions.filter((s) => s.toLowerCase().includes(q));
+  }, [suggestions, value]);
+
+  const exactMatch = useMemo(() => {
+    const q = value.trim().toLowerCase();
+    if (!q) return true;
+    return suggestions.some((s) => s.toLowerCase() === q);
+  }, [suggestions, value]);
+
+  const updatePos = () => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const gap = 4;
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const spaceBelow = viewportH - rect.bottom - gap - 12;
+    const spaceAbove = rect.top - gap - 12;
+    const openUpward = spaceBelow < 180 && spaceAbove > spaceBelow;
+    const width = Math.min(rect.width, viewportW - 16);
+    const left = Math.min(Math.max(8, rect.left), viewportW - width - 8);
+    if (openUpward) {
+      setCoords({ left, width, bottom: viewportH - rect.top + gap });
+    } else {
+      setCoords({ left, width, top: rect.bottom + gap });
+    }
+  };
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePos();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (wrapRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onScrollOrResize = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return;
+      updatePos();
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [open]);
+
+  const showDropdown = open && coords && (filtered.length > 0 || (value.trim().length > 0 && !exactMatch));
+
+  return (
+    <div ref={wrapRef} className="relative">
+      <input
+        type="text"
+        value={value}
+        onFocus={() => setOpen(true)}
+        onClick={() => setOpen(true)}
+        onChange={(e) => {
+          onChange(e.target.value);
+          setOpen(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            setOpen(false);
+          }
+        }}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        className="yd-input w-full pr-8"
+      />
+      {value && (
+        <button
+          type="button"
+          tabIndex={-1}
+          onClick={() => {
+            onChange('');
+            setOpen(true);
+          }}
+          aria-label="清空"
+          className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+
+      {showDropdown &&
+        createPortal(
+          <div
+            ref={menuRef}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              left: coords.left,
+              width: coords.width,
+              top: coords.top,
+              bottom: coords.bottom,
+            }}
+            className="z-[72] max-h-52 overflow-y-auto rounded-xl border border-zinc-200/90 bg-white p-1 shadow-[0_10px_28px_rgba(15,23,42,0.10)]"
+          >
+            {filtered.map((item) => {
+              const selected = item.toLowerCase() === value.trim().toLowerCase();
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onChange(item);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                    selected
+                      ? 'bg-sky-50/90 font-medium text-sky-700'
+                      : 'text-zinc-700 hover:bg-zinc-100/80'
+                  }`}
+                >
+                  <span className="truncate">{item}</span>
+                  {selected && <Check className="h-3.5 w-3.5 shrink-0 text-sky-500" />}
+                </button>
+              );
+            })}
+            {value.trim() && !exactMatch && (
+              <button
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onChange(value.trim());
+                  setOpen(false);
+                }}
+                className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-sky-600 hover:bg-sky-50/70"
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">使用新项「{value.trim()}」（保存时自动创建）</span>
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+}
 
 // ============================================================================
 // 1. RetireModal (Single or Batch)
@@ -253,28 +440,36 @@ export function ItemModal({
   const [pricingMode, setPricingMode] = useState<PricingMode>('time');
   const [status, setStatus] = useState<ItemStatus>('active');
   const [categoryId, setCategoryId] = useState<string>('');
-  const [channelId, setChannelId] = useState<string>('');
-  const [locationId, setLocationId] = useState<string>('');
+  const [channelText, setChannelText] = useState<string>('');
+  const [locationText, setLocationText] = useState<string>('');
   const [parentId, setParentId] = useState<string>('');
   const [expectedRetireAt, setExpectedRetireAt] = useState('');
   const [warrantyUntil, setWarrantyUntil] = useState('');
   const [usageCount, setUsageCount] = useState('0');
+  const [billingInterval, setBillingInterval] = useState('1');
+  const [billingUnit, setBillingUnit] = useState<BillingUnit>('month');
+  const [billingAnchorDate, setBillingAnchorDate] = useState(getLocalTodayString());
+  const [anchorTouched, setAnchorTouched] = useState(false);
+  const [autoRenew, setAutoRenew] = useState(true);
+  const [paidUntil, setPaidUntil] = useState('');
   const [note, setNote] = useState('');
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
   const [errMsg, setErrMsg] = useState('');
 
   // Inline quick-add metadata inputs
-  const [newChannelName, setNewChannelName] = useState('');
-  const [newLocationName, setNewLocationName] = useState('');
   const [newTagName, setNewTagName] = useState('');
 
-  // Transaction form state
+  // Transaction form state (shared by create-mode draft list & edit-mode live mutations)
+  const [pendingTxs, setPendingTxs] = useState<UpsertTransactionInput[]>([]);
   const [txType, setTxType] = useState<'expense' | 'income'>('expense');
   const [txAmount, setTxAmount] = useState('');
   const [txCurrency, setTxCurrency] = useState<Currency>(defaultCurrency);
   const [txDate, setTxDate] = useState(getLocalTodayString());
   const [txInclude, setTxInclude] = useState(true);
   const [txNote, setTxNote] = useState('');
+
+  // Billing records collapsible section in detail view
+  const [billingRecordsOpen, setBillingRecordsOpen] = useState(false);
 
   // Retire modal state
   const [retireOpen, setRetireOpen] = useState(false);
@@ -283,9 +478,11 @@ export function ItemModal({
     if (!open) return;
     setErrMsg('');
     setIconPickerOpen(false);
-    setNewChannelName('');
-    setNewLocationName('');
     setNewTagName('');
+    setTxAmount('');
+    setTxNote('');
+    setBillingRecordsOpen(false);
+    const todayStr = getLocalTodayString();
     if (!isEdit) {
       setShowMore(false);
       setName('');
@@ -293,18 +490,27 @@ export function ItemModal({
       setImageUrl('');
       setPrice('');
       setCurrency(defaultCurrency);
-      setPurchasedAt(getLocalTodayString());
+      setPurchasedAt(todayStr);
       setPricingMode('time');
       setStatus('active');
       setCategoryId('');
-      setChannelId('');
-      setLocationId('');
+      setChannelText('');
+      setLocationText('');
       setParentId('');
       setExpectedRetireAt('');
       setWarrantyUntil('');
       setUsageCount('0');
+      setBillingInterval('1');
+      setBillingUnit('month');
+      setBillingAnchorDate(todayStr);
+      setAnchorTouched(false);
+      setAutoRenew(true);
+      setPaidUntil('');
       setNote('');
       setSelectedTagIds([]);
+      setPendingTxs([]);
+      setTxCurrency(defaultCurrency);
+      setTxDate(todayStr);
     } else {
       setShowMore(true);
       if (detail?.item) {
@@ -318,14 +524,22 @@ export function ItemModal({
         setPricingMode(it.pricing_mode);
         setStatus(it.status);
         setCategoryId(it.category_id ? String(it.category_id) : '');
-        setChannelId(it.channel_id ? String(it.channel_id) : '');
-        setLocationId(it.location_id ? String(it.location_id) : '');
+        setChannelText(it.channel_name || '');
+        setLocationText(it.location_name || '');
         setParentId(it.parent_id ? String(it.parent_id) : '');
         setExpectedRetireAt(it.expected_retire_at ?? '');
         setWarrantyUntil(it.warranty_until ?? '');
         setUsageCount(String(it.usage_count));
+        setBillingInterval(String(it.billing_interval || 1));
+        setBillingUnit(it.billing_unit || 'month');
+        setBillingAnchorDate(it.billing_anchor_date ?? it.purchased_at);
+        setAnchorTouched(Boolean(it.billing_anchor_date && it.billing_anchor_date !== it.purchased_at));
+        setAutoRenew(it.auto_renew ?? true);
+        setPaidUntil(it.paid_until ?? '');
         setNote(it.note || '');
         setSelectedTagIds(it.tags.map((t) => t.id));
+        setTxCurrency(it.currency);
+        setTxDate(todayStr);
       }
     }
   }, [open, isEdit, detail?.item, defaultCurrency]);
@@ -349,21 +563,27 @@ export function ItemModal({
     [allItems, itemId],
   );
 
-  const channelOptions = useMemo(
-    () => [
-      { value: '', label: '未设置' },
-      ...channels.map((ch) => ({ value: String(ch.id), label: ch.name })),
-    ],
-    [channels],
-  );
+  const channelSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const ch of channels) {
+      if (ch.name.trim()) set.add(ch.name.trim());
+    }
+    for (const it of allItems) {
+      if (it.channel_name?.trim()) set.add(it.channel_name.trim());
+    }
+    return Array.from(set);
+  }, [channels, allItems]);
 
-  const locationOptions = useMemo(
-    () => [
-      { value: '', label: '未设置' },
-      ...locations.map((loc) => ({ value: String(loc.id), label: loc.name })),
-    ],
-    [locations],
-  );
+  const locationSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const loc of locations) {
+      if (loc.name.trim()) set.add(loc.name.trim());
+    }
+    for (const it of allItems) {
+      if (it.location_name?.trim()) set.add(it.location_name.trim());
+    }
+    return Array.from(set);
+  }, [locations, allItems]);
 
   const statusOptions = useMemo(
     () => [
@@ -380,8 +600,76 @@ export function ItemModal({
     }
   };
 
+  const handleToggleAutoRenew = (next: boolean) => {
+    if (next) {
+      // Switching non-auto-renew -> auto-renew: infer billing cycle from paidUntil instead of resetting to 1 month
+      if (paidUntil) {
+        const inferred = inferBillingCycleFromDates(purchasedAt, paidUntil);
+        if (inferred) {
+          setBillingInterval(String(inferred.interval));
+          setBillingUnit(inferred.unit);
+        }
+      }
+      if (!billingAnchorDate) {
+        setBillingAnchorDate(purchasedAt || getLocalTodayString());
+      }
+    } else {
+      // Switching auto-renew -> non-auto-renew: prefill paidUntil from current cycle if empty
+      if (!paidUntil && purchasedAt) {
+        const iv = Math.max(1, parseInt(billingInterval, 10) || 1);
+        const computed = addBillingCycleISO(purchasedAt, iv, billingUnit);
+        if (computed) setPaidUntil(computed);
+      }
+    }
+    setAutoRenew(next);
+  };
+
+  const prorationPreview = useMemo(() => {
+    if (pricingMode !== 'recurring' || !autoRenew) return null;
+    return previewFirstCycleProration(
+      purchasedAt,
+      billingAnchorDate || purchasedAt,
+      Math.max(1, parseInt(billingInterval, 10) || 1),
+      billingUnit,
+      Number(price) || 0,
+    );
+  }, [pricingMode, autoRenew, purchasedAt, billingAnchorDate, billingInterval, billingUnit, price]);
+
   const saveMut = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
+      let resolvedChannelId: number | undefined;
+      const cleanChannel = channelText.trim();
+      if (cleanChannel) {
+        const existingCh = channels.find(
+          (ch) => ch.name.trim().toLowerCase() === cleanChannel.toLowerCase(),
+        );
+        if (existingCh) {
+          resolvedChannelId = existingCh.id;
+        } else {
+          const created = await assetsApi.createChannel({ name: cleanChannel });
+          resolvedChannelId = created.channel.id;
+          void qc.invalidateQueries({ queryKey: ['assets', 'meta'] });
+        }
+      }
+
+      let resolvedLocationId: number | undefined;
+      if (pricingMode !== 'recurring') {
+        const cleanLocation = locationText.trim();
+        if (cleanLocation) {
+          const existingLoc = locations.find(
+            (loc) => loc.name.trim().toLowerCase() === cleanLocation.toLowerCase(),
+          );
+          if (existingLoc) {
+            resolvedLocationId = existingLoc.id;
+          } else {
+            const created = await assetsApi.createLocation({ name: cleanLocation });
+            resolvedLocationId = created.location.id;
+            void qc.invalidateQueries({ queryKey: ['assets', 'meta'] });
+          }
+        }
+      }
+
+      const iv = Math.max(1, parseInt(billingInterval, 10) || 1);
       const payload: UpsertItemInput = {
         name: name.trim(),
         icon: icon.trim() || 'package',
@@ -393,13 +681,20 @@ export function ItemModal({
         status: isEdit ? status : status === 'retired' ? 'active' : status,
         parent_id: parentId ? Number(parentId) : undefined,
         category_id: categoryId ? Number(categoryId) : undefined,
-        channel_id: channelId ? Number(channelId) : undefined,
-        location_id: locationId ? Number(locationId) : undefined,
-        expected_retire_at: expectedRetireAt,
-        warranty_until: warrantyUntil,
+        channel_id: resolvedChannelId,
+        location_id: resolvedLocationId,
+        expected_retire_at: pricingMode === 'recurring' ? '' : expectedRetireAt,
+        warranty_until: pricingMode === 'recurring' ? '' : warrantyUntil,
         usage_count: Math.max(0, parseInt(usageCount, 10) || 0),
+        billing_interval: iv,
+        billing_unit: billingUnit,
+        billing_anchor_date:
+          pricingMode === 'recurring' && autoRenew ? billingAnchorDate || purchasedAt : '',
+        auto_renew: autoRenew,
+        paid_until: pricingMode === 'recurring' && !autoRenew ? paidUntil : '',
         note: note.trim(),
         tag_ids: selectedTagIds,
+        ...(!isEdit && pendingTxs.length > 0 ? { initial_transactions: pendingTxs } : {}),
       };
       return isEdit ? assetsApi.updateItem(itemId!, payload) : assetsApi.createItem(payload);
     },
@@ -469,26 +764,6 @@ export function ItemModal({
     },
   });
 
-  const quickChannelMut = useMutation({
-    mutationFn: (n: string) => assetsApi.createChannel({ name: n }),
-    onSuccess: (res) => {
-      setNewChannelName('');
-      setChannelId(String(res.channel.id));
-      void qc.invalidateQueries({ queryKey: ['assets', 'meta'] });
-    },
-    onError: (err: Error) => setErrMsg(err.message),
-  });
-
-  const quickLocationMut = useMutation({
-    mutationFn: (n: string) => assetsApi.createLocation({ name: n }),
-    onSuccess: (res) => {
-      setNewLocationName('');
-      setLocationId(String(res.location.id));
-      void qc.invalidateQueries({ queryKey: ['assets', 'meta'] });
-    },
-    onError: (err: Error) => setErrMsg(err.message),
-  });
-
   const quickTagMut = useMutation({
     mutationFn: (n: string) => assetsApi.createTag({ name: n }),
     onSuccess: (res) => {
@@ -544,7 +819,7 @@ export function ItemModal({
                       className="yd-btn-secondary text-xs"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
-                      撤销退役
+                      {detail.item.pricing_mode === 'recurring' ? '恢复订阅' : '撤销退役'}
                     </button>
                   ) : (
                     <button
@@ -553,7 +828,7 @@ export function ItemModal({
                       className="yd-btn-secondary text-xs"
                     >
                       <Archive className="h-3.5 w-3.5" />
-                      退役/卖出
+                      {detail.item.pricing_mode === 'recurring' ? '退订 / 退役' : '退役/卖出'}
                     </button>
                   )}
                   <Tooltip content="删除物品">
@@ -645,7 +920,13 @@ export function ItemModal({
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <label className="block space-y-1.5">
-                        <span className="yd-label">购入价格</span>
+                        <span className="yd-label">
+                          {pricingMode === 'recurring'
+                            ? autoRenew
+                              ? '每期金额'
+                              : '付费金额'
+                            : '购入价格'}
+                        </span>
                         <div className="relative">
                           <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 font-mono text-sm text-zinc-400">
                             {currencySymbol(currency)}
@@ -662,13 +943,23 @@ export function ItemModal({
                         </div>
                       </label>
                       <div className="space-y-1.5">
-                        <span className="yd-label block">购买日期</span>
+                        <span className="yd-label block">
+                          {pricingMode === 'recurring' ? '起订日期' : '购买日期'}
+                        </span>
                         <DatePicker
                           size="md"
                           clearable
                           value={purchasedAt}
-                          onChange={setPurchasedAt}
-                          ariaLabel="选择购买日期"
+                          onChange={(v) => {
+                            setPurchasedAt(v);
+                            if (!anchorTouched) {
+                              setBillingAnchorDate(v);
+                            }
+                            if (!isEdit && pendingTxs.length === 0) {
+                              setTxDate(v || getLocalTodayString());
+                            }
+                          }}
+                          ariaLabel={pricingMode === 'recurring' ? '选择起订日期' : '选择购买日期'}
                           className="w-full"
                         />
                       </div>
@@ -699,7 +990,7 @@ export function ItemModal({
                         ) : (
                           <ChevronDown className="h-4 w-4" />
                         )}
-                        {showMore ? '收起更多选项' : '更多选项（币种、计价、图标、保修、渠道、子物品等）'}
+                        {showMore ? '收起更多选项' : '更多选项（币种、周期计价、附加收支、保修、渠道等）'}
                       </button>
                     </div>
                   )}
@@ -744,17 +1035,24 @@ export function ItemModal({
                         )}
                       </div>
 
-                      {/* Currency, Pricing Mode, Status, Usage Count (hidden for time-priced items) */}
+                      {/* Currency, Pricing Mode, Status (hidden for recurring - auto inferred from dates), Usage Count (ONLY for usage) */}
                       <div
                         className={`grid grid-cols-1 gap-3 ${
-                          pricingMode !== 'time' ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
+                          pricingMode === 'usage' || pricingMode === 'recurring'
+                            ? 'sm:grid-cols-2'
+                            : 'sm:grid-cols-3'
                         }`}
                       >
                         <div className="space-y-1.5">
                           <span className="yd-label block">币种</span>
                           <Select
                             value={currency}
-                            onChange={(v) => setCurrency(v as Currency)}
+                            onChange={(v) => {
+                              setCurrency(v as Currency);
+                              if (!isEdit && pendingTxs.length === 0) {
+                                setTxCurrency(v as Currency);
+                              }
+                            }}
                             options={CURRENCY_OPTIONS}
                             size="md"
                             searchable={false}
@@ -767,7 +1065,13 @@ export function ItemModal({
                           <span className="yd-label block">计价方式</span>
                           <Select
                             value={pricingMode}
-                            onChange={(v) => setPricingMode(v as PricingMode)}
+                            onChange={(v) => {
+                              const next = v as PricingMode;
+                              setPricingMode(next);
+                              if (next === 'recurring' && !billingAnchorDate) {
+                                setBillingAnchorDate(purchasedAt || getLocalTodayString());
+                              }
+                            }}
                             options={PRICING_MODE_OPTIONS}
                             size="md"
                             searchable={false}
@@ -776,21 +1080,23 @@ export function ItemModal({
                           />
                         </div>
 
-                        <div className="space-y-1.5">
-                          <span className="yd-label block">使用状态</span>
-                          <Select
-                            value={status}
-                            disabled={status === 'retired'}
-                            onChange={(v) => setStatus(v as ItemStatus)}
-                            options={statusOptions}
-                            size="md"
-                            searchable={false}
-                            className="w-full"
-                            ariaLabel="选择使用状态"
-                          />
-                        </div>
+                        {pricingMode !== 'recurring' && (
+                          <div className="space-y-1.5">
+                            <span className="yd-label block">使用状态</span>
+                            <Select
+                              value={status}
+                              disabled={status === 'retired'}
+                              onChange={(v) => setStatus(v as ItemStatus)}
+                              options={statusOptions}
+                              size="md"
+                              searchable={false}
+                              className="w-full"
+                              ariaLabel="选择使用状态"
+                            />
+                          </div>
+                        )}
 
-                        {pricingMode !== 'time' && (
+                        {pricingMode === 'usage' && (
                           <div className="space-y-1.5">
                             <span className="yd-label block">使用次数</span>
                             <div className="flex items-center gap-1.5">
@@ -826,37 +1132,157 @@ export function ItemModal({
                         )}
                       </div>
 
-                      {/* Warranty & Expected Retire */}
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <div className="space-y-1.5">
-                          <span className="yd-label block">保修 / 保质期到期日</span>
-                          <DatePicker
-                            size="md"
-                            clearable
-                            value={warrantyUntil}
-                            onChange={setWarrantyUntil}
-                            ariaLabel="选择保修或保质期到期日"
-                            className="w-full"
-                          />
+                      {/* Recurring Billing Config OR Warranty & Expected Retire */}
+                      {pricingMode === 'recurring' ? (
+                        <div className="space-y-3 rounded-xl border border-sky-200/70 bg-sky-50/35 p-3">
+                          <div className="flex items-center gap-1.5">
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-zinc-700">
+                              <input
+                                type="checkbox"
+                                checked={autoRenew}
+                                onChange={(e) => handleToggleAutoRenew(e.target.checked)}
+                              />
+                              <span>自动续费</span>
+                            </label>
+                            <InfoTooltip
+                              ariaLabel="自动续费说明"
+                              content="开启后按账单周期持续扣费；关闭则仅填到期日，按起订日至到期日摊算持有成本，到期后自动停止计入。"
+                            />
+                          </div>
+
+                          {autoRenew ? (
+                            <>
+                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <div className="space-y-1.5">
+                                  <span className="yd-label block">账单周期</span>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="shrink-0 text-xs text-zinc-500">每</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={3650}
+                                      value={billingInterval}
+                                      onChange={(e) => setBillingInterval(e.target.value)}
+                                      className="yd-input w-20 text-center font-mono"
+                                      aria-label="账单周期间隔"
+                                    />
+                                    <Select
+                                      value={billingUnit}
+                                      onChange={(v) => setBillingUnit(v as BillingUnit)}
+                                      options={BILLING_UNIT_OPTIONS}
+                                      size="md"
+                                      searchable={false}
+                                      className="min-w-0 flex-1"
+                                      ariaLabel="账单周期单位"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center gap-1">
+                                    <span className="yd-label">账单日</span>
+                                    <InfoTooltip
+                                      ariaLabel="账单日说明"
+                                      content="默认与起订日相同；若不同，首期将按实际天数比例折算金额，外币按各账单日当日汇率折算。"
+                                    />
+                                  </div>
+                                  <DatePicker
+                                    size="md"
+                                    clearable
+                                    value={billingAnchorDate}
+                                    onChange={(v) => {
+                                      setBillingAnchorDate(v);
+                                      setAnchorTouched(Boolean(v && v !== purchasedAt));
+                                    }}
+                                    ariaLabel="选择账单日"
+                                    className="w-full"
+                                  />
+                                </div>
+                              </div>
+
+                              {prorationPreview?.prorated && (
+                                <div className="rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-sky-700">
+                                  首期按{' '}
+                                  <span className="font-mono font-medium">
+                                    {prorationPreview.actualDays}/{prorationPreview.fullDays}
+                                  </span>{' '}
+                                  天折算
+                                  {Number(price) > 0 && (
+                                    <>
+                                      ，约{' '}
+                                      <span className="font-mono font-semibold">
+                                        {formatMoney(prorationPreview.amount, currency, hideAmounts)}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center gap-1">
+                                <span className="yd-label">到期日</span>
+                                <InfoTooltip
+                                  ariaLabel="到期日说明"
+                                  content="按起订日至到期日摊算持有成本，到期后自动停止计入；留空默认 1 个月后到期。"
+                                />
+                              </div>
+                              <DatePicker
+                                size="md"
+                                clearable
+                                value={paidUntil}
+                                onChange={(v) => {
+                                  setPaidUntil(v);
+                                  if (v) {
+                                    const inferred = inferBillingCycleFromDates(purchasedAt, v);
+                                    if (inferred) {
+                                      setBillingInterval(String(inferred.interval));
+                                      setBillingUnit(inferred.unit);
+                                    }
+                                  }
+                                }}
+                                ariaLabel="选择到期日"
+                                className="w-full"
+                              />
+                            </div>
+                          )}
                         </div>
-                        <div className="space-y-1.5">
-                          <span className="yd-label block">预计退役日期</span>
-                          <DatePicker
-                            size="md"
-                            clearable
-                            value={expectedRetireAt}
-                            onChange={setExpectedRetireAt}
-                            ariaLabel="选择预计退役日期"
-                            className="w-full"
-                          />
+                      ) : (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <span className="yd-label block">保修 / 保质期到期日</span>
+                            <DatePicker
+                              size="md"
+                              clearable
+                              value={warrantyUntil}
+                              onChange={setWarrantyUntil}
+                              ariaLabel="选择保修或保质期到期日"
+                              className="w-full"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <span className="yd-label block">预计退役日期</span>
+                            <DatePicker
+                              size="md"
+                              clearable
+                              value={expectedRetireAt}
+                              onChange={setExpectedRetireAt}
+                              ariaLabel="选择预计退役日期"
+                              className="w-full"
+                            />
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       {/* Parent Item Assignment (Option A) */}
                       <div className="space-y-1.5">
-                        <span className="yd-label block">
-                          归属父物品（可随时挂载为配件或解除归属）
-                        </span>
+                        <div className="flex items-center gap-1">
+                          <span className="yd-label">归属父物品</span>
+                          <InfoTooltip
+                            ariaLabel="归属父物品说明"
+                            content="可将本物品挂载为其他物品的配件，或随时解除归属转为独立物品。"
+                          />
+                        </div>
                         <Select
                           value={parentId}
                           onChange={setParentId}
@@ -867,67 +1293,41 @@ export function ItemModal({
                         />
                       </div>
 
-                      {/* Channel & Location (Fixed flex min-w-0 + shrink-0, zero overlap) */}
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {/* Channel & Location (single SuggestInput combobox; merged into "订阅渠道" for recurring) */}
+                      <div
+                        className={`grid grid-cols-1 gap-3 ${
+                          pricingMode === 'recurring' ? '' : 'sm:grid-cols-2'
+                        }`}
+                      >
                         <div className="min-w-0 space-y-1.5">
-                          <span className="yd-label block">购买渠道</span>
-                          <Select
-                            value={channelId}
-                            onChange={setChannelId}
-                            options={channelOptions}
-                            size="md"
-                            className="w-full"
-                            ariaLabel="选择购买渠道"
+                          <span className="yd-label block">
+                            {pricingMode === 'recurring' ? '订阅渠道' : '购买渠道'}
+                          </span>
+                          <SuggestInput
+                            value={channelText}
+                            onChange={setChannelText}
+                            suggestions={channelSuggestions}
+                            placeholder={
+                              pricingMode === 'recurring'
+                                ? '输入或选择订阅渠道（如 App Store、官网、支付宝）'
+                                : '输入或选择购买渠道（如京东、淘宝、官网）'
+                            }
+                            ariaLabel={pricingMode === 'recurring' ? '订阅渠道' : '购买渠道'}
                           />
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={newChannelName}
-                              onChange={(e) => setNewChannelName(e.target.value)}
-                              placeholder="新建渠道..."
-                              className="yd-input-sm min-w-0 flex-1"
-                            />
-                            <button
-                              type="button"
-                              disabled={!newChannelName.trim() || quickChannelMut.isPending}
-                              onClick={() => quickChannelMut.mutate(newChannelName.trim())}
-                              className="yd-btn-secondary shrink-0 whitespace-nowrap"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                              新建
-                            </button>
-                          </div>
                         </div>
 
-                        <div className="min-w-0 space-y-1.5">
-                          <span className="yd-label block">存放位置</span>
-                          <Select
-                            value={locationId}
-                            onChange={setLocationId}
-                            options={locationOptions}
-                            size="md"
-                            className="w-full"
-                            ariaLabel="选择存放位置"
-                          />
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={newLocationName}
-                              onChange={(e) => setNewLocationName(e.target.value)}
-                              placeholder="新建位置..."
-                              className="yd-input-sm min-w-0 flex-1"
+                        {pricingMode !== 'recurring' && (
+                          <div className="min-w-0 space-y-1.5">
+                            <span className="yd-label block">存放位置</span>
+                            <SuggestInput
+                              value={locationText}
+                              onChange={setLocationText}
+                              suggestions={locationSuggestions}
+                              placeholder="输入或选择存放位置（如书房、随身、卧室）"
+                              ariaLabel="存放位置"
                             />
-                            <button
-                              type="button"
-                              disabled={!newLocationName.trim() || quickLocationMut.isPending}
-                              onClick={() => quickLocationMut.mutate(newLocationName.trim())}
-                              className="yd-btn-secondary shrink-0 whitespace-nowrap"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                              新建
-                            </button>
                           </div>
-                        </div>
+                        )}
                       </div>
 
                       {/* Tags */}
@@ -1054,12 +1454,18 @@ export function ItemModal({
                   </div>
                 )}
 
-                {/* Extra Transactions Section */}
-                {isEdit && detail && (
+                {/* Extra Transactions Section (available during BOTH creation when expanded AND editing) */}
+                {((isEdit && detail) || (!isEdit && showMore)) && (
                   <div className="space-y-3 border-t border-zinc-100 pt-4">
-                    <h4 className="text-[13px] font-semibold text-zinc-800">
-                      附加收支明细（{detail.transactions.length}）
-                    </h4>
+                    <div className="flex items-center gap-1.5">
+                      <h4 className="text-[13px] font-semibold text-zinc-800">
+                        附加收支明细（{isEdit ? detail!.transactions.length : pendingTxs.length}）
+                      </h4>
+                      <InfoTooltip
+                        ariaLabel="附加收支说明"
+                        content="可录入安装费、中介费、押金、维修费或回收收入等；新建时随物品一并保存。"
+                      />
+                    </div>
 
                     <div className="yd-panel-subtle space-y-2.5 p-3">
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -1101,7 +1507,7 @@ export function ItemModal({
                           type="text"
                           value={txNote}
                           onChange={(e) => setTxNote(e.target.value)}
-                          placeholder="备注（例如：维修费、贴膜、出租收入）"
+                          placeholder="备注（例如：安装费、中介费、维修费、出租收入）"
                           className="yd-input-sm min-w-0 flex-1"
                         />
                         {txType === 'expense' && (
@@ -1117,7 +1523,25 @@ export function ItemModal({
                         <button
                           type="button"
                           disabled={!txAmount || Number(txAmount) <= 0 || addTxMut.isPending}
-                          onClick={() => addTxMut.mutate()}
+                          onClick={() => {
+                            if (isEdit) {
+                              addTxMut.mutate();
+                            } else {
+                              setPendingTxs((prev) => [
+                                ...prev,
+                                {
+                                  type: txType,
+                                  amount: Number(txAmount) || 0,
+                                  currency: txCurrency,
+                                  occurred_at: txDate || purchasedAt || getLocalTodayString(),
+                                  include_in_cost: txType === 'expense' ? txInclude : false,
+                                  note: txNote.trim(),
+                                },
+                              ]);
+                              setTxAmount('');
+                              setTxNote('');
+                            }
+                          }}
                           className="yd-btn-primary shrink-0 py-1.5"
                         >
                           <Plus className="h-3.5 w-3.5" />
@@ -1126,11 +1550,11 @@ export function ItemModal({
                       </div>
                     </div>
 
-                    {detail.transactions.length > 0 && (
+                    {!isEdit && pendingTxs.length > 0 && (
                       <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200/75 bg-white">
-                        {detail.transactions.map((tx) => (
+                        {pendingTxs.map((tx, idx) => (
                           <div
-                            key={tx.id}
+                            key={`${tx.occurred_at}-${idx}`}
                             className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
                           >
                             <div className="min-w-0">
@@ -1142,10 +1566,66 @@ export function ItemModal({
                                 >
                                   {tx.type === 'expense' ? '支出' : '收入'}
                                 </span>
+                                {tx.type === 'expense' && tx.include_in_cost === false && (
+                                  <span className="yd-badge yd-badge-neutral">不计入成本</span>
+                                )}
+                                <span className="font-mono text-zinc-400">{tx.occurred_at}</span>
+                              </div>
+                              {tx.note && <div className="mt-0.5 text-zinc-600">{tx.note}</div>}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <div className="text-right font-mono">
+                                <div
+                                  className={
+                                    tx.type === 'expense'
+                                      ? 'font-medium text-zinc-800'
+                                      : 'font-medium text-emerald-600'
+                                  }
+                                >
+                                  {tx.type === 'expense' ? '+' : '-'}
+                                  {formatMoney(tx.amount, tx.currency ?? currency, hideAmounts)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingTxs((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="yd-btn-danger-icon"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {isEdit && detail && detail.transactions.length > 0 && (
+                      <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200/75 bg-white">
+                        {detail.transactions.map((tx) => (
+                          <div
+                            key={tx.id}
+                            className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`yd-badge ${
+                                    tx.type === 'expense' ? 'yd-badge-red' : 'yd-badge-emerald'
+                                  }`}
+                                >
+                                  {tx.type === 'expense' ? '支出' : '收入'}
+                                </span>
                                 {tx.type === 'expense' && !tx.include_in_cost && (
                                   <span className="yd-badge yd-badge-neutral">不计入成本</span>
                                 )}
                                 <span className="font-mono text-zinc-400">{tx.occurred_at}</span>
+                                {tx.currency !== defaultCurrency && tx.rate_date && (
+                                  <span className="text-[11px] text-zinc-400">
+                                    · 汇率日 {tx.rate_date}
+                                  </span>
+                                )}
                               </div>
                               {tx.note && <div className="mt-0.5 text-zinc-600">{tx.note}</div>}
                             </div>
@@ -1179,6 +1659,82 @@ export function ItemModal({
                         ))}
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* Collapsible Recurring Billing History (Edit / Detail view) */}
+                {isEdit && detail && detail.item.pricing_mode === 'recurring' && (
+                  <div className="space-y-2.5 border-t border-zinc-100 pt-4">
+                    <button
+                      type="button"
+                      onClick={() => setBillingRecordsOpen((v) => !v)}
+                      className="flex w-full items-center justify-between text-left"
+                    >
+                      <h4 className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-zinc-800">
+                        <CalendarClock className="h-4 w-4 text-sky-500" />
+                        账单周期明细（{detail.billing_records.length} 期）
+                        <InfoTooltip
+                          ariaLabel="账单汇率说明"
+                          content="外币账单均按各期账单日当日历史汇率折算。"
+                        />
+                      </h4>
+                      <span className="inline-flex items-center gap-1 text-xs text-zinc-400">
+                        {billingRecordsOpen ? '收起' : '展开'}
+                        {billingRecordsOpen ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {billingRecordsOpen &&
+                      (detail.billing_records.length === 0 ? (
+                        <div className="rounded-lg bg-[#f8fafc] px-3 py-2.5 text-xs text-zinc-400">
+                          当前尚未产生账单周期。
+                        </div>
+                      ) : (
+                        <div className="max-h-60 divide-y divide-zinc-100 overflow-y-auto rounded-xl border border-zinc-200/75 bg-white">
+                          {detail.billing_records.map((rec, idx) => (
+                            <div
+                              key={`${rec.date}-${idx}`}
+                              className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono font-medium text-zinc-700">
+                                    {rec.date}
+                                  </span>
+                                  <span className="text-[11px] text-zinc-400">
+                                    {rec.period_start} ~ {rec.period_end}
+                                  </span>
+                                  {rec.prorated && (
+                                    <span className="yd-badge yd-badge-sky text-[10px]">
+                                      首期折算 {Math.round(rec.ratio * 100)}%
+                                    </span>
+                                  )}
+                                </div>
+                                {rec.currency !== rec.display_currency && (
+                                  <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
+                                    汇率 1 {rec.currency} = {rec.exchange_rate.toFixed(4)}{' '}
+                                    {rec.display_currency}（{rec.rate_date}）
+                                  </div>
+                                )}
+                              </div>
+                              <div className="shrink-0 text-right font-mono">
+                                <div className="font-medium text-zinc-800">
+                                  {formatMoney(rec.converted_amount, rec.display_currency, hideAmounts)}
+                                </div>
+                                {rec.currency !== rec.display_currency && (
+                                  <div className="text-[11px] text-zinc-400">
+                                    {formatMoney(rec.original_amount, rec.currency, hideAmounts)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
                   </div>
                 )}
               </>

@@ -23,7 +23,7 @@ interface OverviewBarProps {
   onFilterWarranty: (status: 'expiring_soon' | 'expired') => void;
 }
 
-const CURRENCIES: Currency[] = ['CNY', 'USD', 'EUR'];
+const CURRENCIES: Currency[] = ['CNY', 'USD', 'EUR', 'RUB'];
 const PERIODS: { key: CostPeriod; label: string }[] = [
   { key: 'daily', label: '日均' },
   { key: 'monthly', label: '月均' },
@@ -53,6 +53,7 @@ export function OverviewBar({
 
   const usdInCNY = rates?.rates?.USD ? (1 / rates.rates.USD).toFixed(2) : '--';
   const eurInCNY = rates?.rates?.EUR ? (1 / rates.rates.EUR).toFixed(2) : '--';
+  const rub100InCNY = rates?.rates?.RUB ? (100 / rates.rates.RUB).toFixed(2) : '--';
   const rateSourceText =
     rates?.source === 'live' ? '实时' : rates?.source === 'cached' ? '缓存' : '参考';
 
@@ -80,7 +81,7 @@ export function OverviewBar({
               {formatMoney(summary?.total_asset ?? 0, cur, hidden)}
             </div>
             <div className="mt-1 text-[11px] text-zinc-400">
-              {settings.exclude_retired ? '已排除退役物品' : '包含退役物品'} · 含不计价物品
+              {settings.exclude_retired ? '已排除退役' : '包含退役'} · 不含周期订阅
             </div>
           </div>
 
@@ -106,7 +107,7 @@ export function OverviewBar({
             <div className="mt-1.5 font-mono text-lg sm:text-2xl font-semibold tracking-tight text-sky-600 truncate">
               {formatMoneyExact(periodCost, cur, hidden)}
             </div>
-            <div className="mt-1 text-[11px] text-zinc-400">仅统计按时间计价物品</div>
+            <div className="mt-1 text-[11px] text-zinc-400">按时间 + 服役中周期订阅</div>
           </div>
 
           {/* Net Spent & Recovery */}
@@ -150,6 +151,7 @@ export function OverviewBar({
                       </div>
                       <div>1 USD ≈ ¥{usdInCNY}</div>
                       <div>1 EUR ≈ ¥{eurInCNY}</div>
+                      <div>100 RUB ≈ ¥{rub100InCNY}</div>
                       {rates?.fetched_at && (
                         <div className="font-sans text-zinc-400">
                           更新：{formatDateTimeInTimezone(rates.fetched_at, userTimezone)}
@@ -192,7 +194,7 @@ export function OverviewBar({
 
               <div className="flex items-center gap-1.5">
                 {(summary?.warranty_expiring_count ?? 0) > 0 && (
-                  <Tooltip content="点击筛选 30 天内过保/到期物品">
+                  <Tooltip content="点击筛选临近过保 / 即将续费物品">
                     <button
                       type="button"
                       onClick={() => onFilterWarranty('expiring_soon')}
@@ -204,21 +206,21 @@ export function OverviewBar({
                   </Tooltip>
                 )}
                 {(summary?.warranty_expired_count ?? 0) > 0 && (
-                  <Tooltip content="点击筛选已过期物品">
+                  <Tooltip content="点击筛选已过保 / 已到期物品">
                     <button
                       type="button"
                       onClick={() => onFilterWarranty('expired')}
                       className="yd-badge yd-badge-red hover:opacity-85"
                     >
                       <ShieldAlert className="h-3 w-3" />
-                      已过保 {summary?.warranty_expired_count}
+                      已到期 {summary?.warranty_expired_count}
                     </button>
                   </Tooltip>
                 )}
                 {(summary?.warranty_expiring_count ?? 0) === 0 &&
                   (summary?.warranty_expired_count ?? 0) === 0 && (
                     <span className="font-mono text-[11px] text-zinc-400">
-                      $≈¥{usdInCNY} · €≈¥{eurInCNY}
+                      $≈¥{usdInCNY} · €≈¥{eurInCNY} · 100₽≈¥{rub100InCNY}
                     </span>
                   )}
               </div>

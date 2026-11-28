@@ -48,33 +48,47 @@ type AssetsExchangeRate struct {
 	FetchedAt     time.Time
 }
 
+type AssetsHistoricalExchangeRate struct {
+	RateDate      time.Time
+	BaseCurrency  string
+	QuoteCurrency string
+	Rate          float64
+	Source        string
+	FetchedAt     time.Time
+}
+
 type AssetsItem struct {
-	ID               int64
-	UserID           int64
-	ParentID         *int64
-	CategoryID       *int64
-	ChannelID        *int64
-	LocationID       *int64
-	Name             string
-	Icon             string
-	ImageUrl         string
-	PriceCents       int64
-	Currency         string
-	PurchasedAt      time.Time
-	PricingMode      string
-	Status           string
-	ExpectedRetireAt *time.Time
-	WarrantyUntil    *time.Time
-	UsageCount       int32
-	RetiredAt        *time.Time
-	RetireReason     string
-	SoldPriceCents   int64
-	SoldCurrency     string
-	RetireNote       string
-	Note             string
-	SortOrder        int32
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ID                int64
+	UserID            int64
+	ParentID          *int64
+	CategoryID        *int64
+	ChannelID         *int64
+	LocationID        *int64
+	Name              string
+	Icon              string
+	ImageUrl          string
+	PriceCents        int64
+	Currency          string
+	PurchasedAt       time.Time
+	PricingMode       string
+	Status            string
+	ExpectedRetireAt  *time.Time
+	WarrantyUntil     *time.Time
+	UsageCount        int32
+	RetiredAt         *time.Time
+	RetireReason      string
+	SoldPriceCents    int64
+	SoldCurrency      string
+	RetireNote        string
+	Note              string
+	SortOrder         int32
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	BillingInterval   int32
+	BillingUnit       string
+	BillingAnchorDate *time.Time
+	AutoRenew         bool
+	PaidUntil         *time.Time
 }
 
 type AssetsItemTag struct {

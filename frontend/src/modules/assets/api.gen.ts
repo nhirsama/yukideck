@@ -7,14 +7,14 @@
  * UserSettings represents per-user display preferences for the assets workspace.
  */
 export interface UserSettings {
-  display_currency: 'CNY' | 'USD' | 'EUR';
+  display_currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   cost_period: 'daily' | 'monthly' | 'yearly';
   exclude_retired: boolean;
   hide_amounts: boolean;
   default_view: 'card' | 'list' | 'folder';
 }
 export interface UpdateSettingsInput {
-  display_currency?: 'CNY' | 'USD' | 'EUR';
+  display_currency?: 'CNY' | 'USD' | 'EUR' | 'RUB';
   cost_period?: 'daily' | 'monthly' | 'yearly';
   exclude_retired?: boolean;
   hide_amounts?: boolean;
@@ -88,8 +88,10 @@ export interface TransactionView {
   item_id: number /* int64 */;
   type: 'expense' | 'income';
   amount: number /* float64 */;
-  currency: 'CNY' | 'USD' | 'EUR';
+  currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   converted_amount: number /* float64 */;
+  exchange_rate?: number /* float64 */;
+  rate_date?: string;
   occurred_at: string;
   include_in_cost: boolean;
   note: string;
@@ -98,7 +100,7 @@ export interface TransactionView {
 export interface UpsertTransactionInput {
   type: 'expense' | 'income';
   amount: number /* float64 */;
-  currency?: 'CNY' | 'USD' | 'EUR';
+  currency?: 'CNY' | 'USD' | 'EUR' | 'RUB';
   occurred_at?: string; // YYYY-MM-DD
   include_in_cost?: boolean;
   note?: string;
@@ -112,24 +114,47 @@ export interface UpsertItemInput {
   icon?: string;
   image_url?: string;
   price: number /* float64 */;
-  currency?: 'CNY' | 'USD' | 'EUR';
+  currency?: 'CNY' | 'USD' | 'EUR' | 'RUB';
   purchased_at?: string; // YYYY-MM-DD
-  pricing_mode?: 'time' | 'usage' | 'none';
+  pricing_mode?: 'time' | 'usage' | 'none' | 'recurring';
   status?: 'active' | 'favorite' | 'retired';
   expected_retire_at?: string; // YYYY-MM-DD or empty
   warranty_until?: string; // YYYY-MM-DD or empty
   usage_count?: number /* int32 */;
+  billing_interval?: number /* int32 */;
+  billing_unit?: 'day' | 'month' | 'year';
+  billing_anchor_date?: string; // YYYY-MM-DD or empty
+  auto_renew?: boolean;
+  paid_until?: string; // YYYY-MM-DD or empty
   note?: string;
   tag_ids?: number /* int64 */[];
+  initial_transactions?: UpsertTransactionInput[];
 }
 export interface UseItemInput {
   delta: number /* int32 */; // default 1; may be negative to undo
+}
+export interface RenewItemInput {
+  periods?: number /* int32 */; // default 1
+  from_today?: boolean; // renew starting from today if already expired
+}
+export interface BillingRecordView {
+  date: string; // billing/charge date YYYY-MM-DD
+  period_start: string;
+  period_end: string;
+  prorated: boolean;
+  ratio: number /* float64 */;
+  original_amount: number /* float64 */;
+  currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
+  converted_amount: number /* float64 */;
+  display_currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
+  exchange_rate: number /* float64 */;
+  rate_date: string;
 }
 export interface RetireItemInput {
   retired_at?: string; // YYYY-MM-DD
   retire_reason: 'sold' | 'gifted' | 'lost' | 'expired' | 'discarded' | 'other';
   sold_price?: number /* float64 */;
-  sold_currency?: 'CNY' | 'USD' | 'EUR';
+  sold_currency?: 'CNY' | 'USD' | 'EUR' | 'RUB';
   retire_note?: string;
 }
 export interface BatchItemInput {
@@ -147,9 +172,9 @@ export interface ItemRef {
   image_url: string;
   status: 'active' | 'favorite' | 'retired';
   price: number /* float64 */;
-  currency: 'CNY' | 'USD' | 'EUR';
+  currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   total_invested: number /* float64 */;
-  display_currency: 'CNY' | 'USD' | 'EUR';
+  display_currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
 }
 /**
  * ItemView is the enriched item returned in list and detail endpoints.
@@ -168,21 +193,34 @@ export interface ItemView {
   icon: string;
   image_url: string;
   price: number /* float64 */;
-  currency: 'CNY' | 'USD' | 'EUR';
+  currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   converted_price: number /* float64 */;
-  display_currency: 'CNY' | 'USD' | 'EUR';
+  display_currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   purchased_at: string;
-  pricing_mode: 'time' | 'usage' | 'none';
+  pricing_mode: 'time' | 'usage' | 'none' | 'recurring';
   status: 'active' | 'favorite' | 'retired';
   expected_retire_at?: string;
   warranty_until?: string;
   warranty_days_left?: number /* int */;
   warranty_status: 'none' | 'active' | 'expiring_soon' | 'expired';
   usage_count: number /* int32 */;
+  /**
+   * Recurring billing config & derived status
+   */
+  billing_interval: number /* int32 */;
+  billing_unit: 'day' | 'month' | 'year';
+  billing_anchor_date?: string;
+  auto_renew: boolean;
+  paid_until?: string;
+  next_billing_date?: string;
+  billing_days_left?: number /* int */;
+  billing_status: 'none' | 'upcoming' | 'active' | 'renewing_soon' | 'expiring_soon' | 'expired';
+  billing_cycles: number /* int */;
+  recurring_price_converted: number /* float64 */;
   retired_at?: string;
   retire_reason: '' | 'sold' | 'gifted' | 'lost' | 'expired' | 'discarded' | 'other';
   sold_price: number /* float64 */;
-  sold_currency: 'CNY' | 'USD' | 'EUR';
+  sold_currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   retire_note: string;
   note: string;
   sort_order: number /* int32 */;
@@ -197,6 +235,8 @@ export interface ItemView {
   total_recovered: number /* float64 */;
   net_spent: number /* float64 */;
   daily_cost?: number /* float64 */;
+  monthly_cost?: number /* float64 */;
+  yearly_cost?: number /* float64 */;
   usage_cost?: number /* float64 */;
   children_count: number /* int */;
   children_total_invested: number /* float64 */;
@@ -208,10 +248,11 @@ export interface ItemDetailResponse {
   parent?: ItemRef;
   children: ItemRef[];
   transactions: TransactionView[];
+  billing_records: BillingRecordView[];
   rates: ExchangeRatesView;
 }
 export interface SummaryView {
-  display_currency: 'CNY' | 'USD' | 'EUR';
+  display_currency: 'CNY' | 'USD' | 'EUR' | 'RUB';
   total_asset: number /* float64 */;
   total_count: number /* int */;
   total_invested: number /* float64 */;

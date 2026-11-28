@@ -164,7 +164,8 @@ SELECT
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 FROM assets_items
 WHERE user_id = $1
 ORDER BY sort_order ASC, id ASC;
@@ -175,7 +176,8 @@ SELECT
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until
 FROM assets_items
 WHERE user_id = $1 AND id = $2;
 
@@ -189,47 +191,70 @@ INSERT INTO assets_items (
     user_id, parent_id, category_id, channel_id, location_id,
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until,
     note, sort_order
 ) VALUES (
     $1, $2, $3, $4, $5,
     $6, $7, $8, $9, $10, $11,
     $12, $13, $14, $15, $16,
-    $17, $18
+    $17, $18, $19, $20, $21,
+    $22, $23
 )
 RETURNING
     id, user_id, parent_id, category_id, channel_id, location_id,
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at;
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until;
 
 -- name: UpdateItem :one
 UPDATE assets_items
 SET
-    parent_id          = $3,
-    category_id        = $4,
-    channel_id         = $5,
-    location_id        = $6,
-    name               = $7,
-    icon               = $8,
-    image_url          = $9,
-    price_cents        = $10,
-    currency           = $11,
-    purchased_at       = $12,
-    pricing_mode       = $13,
-    status             = $14,
-    expected_retire_at = $15,
-    warranty_until     = $16,
-    usage_count        = $17,
-    note               = $18,
-    updated_at         = NOW()
+    parent_id           = $3,
+    category_id         = $4,
+    channel_id          = $5,
+    location_id         = $6,
+    name                = $7,
+    icon                = $8,
+    image_url           = $9,
+    price_cents         = $10,
+    currency            = $11,
+    purchased_at        = $12,
+    pricing_mode        = $13,
+    status              = $14,
+    expected_retire_at  = $15,
+    warranty_until      = $16,
+    usage_count         = $17,
+    billing_interval    = $18,
+    billing_unit        = $19,
+    billing_anchor_date = $20,
+    auto_renew          = $21,
+    paid_until          = $22,
+    note                = $23,
+    updated_at          = NOW()
 WHERE user_id = $1 AND id = $2
 RETURNING
     id, user_id, parent_id, category_id, channel_id, location_id,
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at;
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until;
+
+-- name: UpdateItemPaidUntil :one
+UPDATE assets_items
+SET
+    paid_until = $3,
+    updated_at = NOW()
+WHERE user_id = $1 AND id = $2
+RETURNING
+    id, user_id, parent_id, category_id, channel_id, location_id,
+    name, icon, image_url, price_cents, currency, purchased_at,
+    pricing_mode, status, expected_retire_at, warranty_until, usage_count,
+    retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until;
 
 -- name: DeleteItem :execrows
 DELETE FROM assets_items
@@ -244,7 +269,8 @@ RETURNING
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at;
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until;
 
 -- name: RetireItem :one
 UPDATE assets_items
@@ -262,7 +288,8 @@ RETURNING
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at;
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until;
 
 -- name: UnretireItem :one
 UPDATE assets_items
@@ -280,7 +307,8 @@ RETURNING
     name, icon, image_url, price_cents, currency, purchased_at,
     pricing_mode, status, expected_retire_at, warranty_until, usage_count,
     retired_at, retire_reason, sold_price_cents, sold_currency, retire_note,
-    note, sort_order, created_at, updated_at;
+    note, sort_order, created_at, updated_at,
+    billing_interval, billing_unit, billing_anchor_date, auto_renew, paid_until;
 
 -- name: UpdateItemSortOrder :exec
 UPDATE assets_items
@@ -368,6 +396,22 @@ WHERE base_currency = $1;
 INSERT INTO assets_exchange_rates (base_currency, quote_currency, rate, source, fetched_at)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (base_currency, quote_currency) DO UPDATE SET
+    rate       = EXCLUDED.rate,
+    source     = EXCLUDED.source,
+    fetched_at = EXCLUDED.fetched_at;
+
+-- Historical Exchange Rates
+
+-- name: ListHistoricalExchangeRates :many
+SELECT rate_date, base_currency, quote_currency, rate, source, fetched_at
+FROM assets_historical_exchange_rates
+WHERE base_currency = $1
+ORDER BY rate_date ASC, quote_currency ASC;
+
+-- name: UpsertHistoricalExchangeRate :exec
+INSERT INTO assets_historical_exchange_rates (rate_date, base_currency, quote_currency, rate, source, fetched_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (rate_date, base_currency, quote_currency) DO UPDATE SET
     rate       = EXCLUDED.rate,
     source     = EXCLUDED.source,
     fetched_at = EXCLUDED.fetched_at;

@@ -161,6 +161,11 @@ export default function AssetsPage() {
         expected_retire_at: item.expected_retire_at ?? '',
         warranty_until: item.warranty_until ?? '',
         usage_count: item.usage_count,
+        billing_interval: item.billing_interval,
+        billing_unit: item.billing_unit,
+        billing_anchor_date: item.billing_anchor_date ?? '',
+        auto_renew: item.auto_renew,
+        paid_until: item.paid_until ?? '',
         note: item.note,
         tag_ids: item.tags.map((t) => t.id),
       }),
@@ -248,6 +253,7 @@ export default function AssetsPage() {
   const hasActiveFilters =
     Boolean(query.q) ||
     Boolean(query.category_id) ||
+    Boolean(query.pricing_mode) ||
     Boolean(query.status) ||
     Boolean(query.retire_reason) ||
     Boolean(query.min_price) ||

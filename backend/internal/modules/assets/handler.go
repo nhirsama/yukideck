@@ -58,6 +58,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Put("/items/{id}", httpx.Handle(h.logger, h.updateItem))
 	r.Delete("/items/{id}", httpx.Handle(h.logger, h.deleteItem))
 	r.Post("/items/{id}/use", httpx.Handle(h.logger, h.useItem))
+	r.Post("/items/{id}/renew", httpx.Handle(h.logger, h.renewItem))
 	r.Post("/items/{id}/retire", httpx.Handle(h.logger, h.retireItem))
 	r.Post("/items/{id}/unretire", httpx.Handle(h.logger, h.unretireItem))
 
@@ -354,6 +355,7 @@ func (h *Handler) listItems(w http.ResponseWriter, r *http.Request) error {
 		Today:          q.Get("today"),
 		Currency:       q.Get("currency"),
 		Query:          q.Get("q"),
+		PricingMode:    q.Get("pricing_mode"),
 		Status:         q.Get("status"),
 		RetireReason:   q.Get("retire_reason"),
 		PurchasedFrom:  q.Get("purchased_from"),
@@ -515,6 +517,29 @@ func (h *Handler) useItem(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	item, err := h.svc.UseItem(r.Context(), uid, id, in.Delta, r.URL.Query().Get("today"))
+	if err != nil {
+		return err
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"item": item})
+	return nil
+}
+
+func (h *Handler) renewItem(w http.ResponseWriter, r *http.Request) error {
+	uid, ok := auth.UserID(r.Context())
+	if !ok {
+		return httpx.Unauthorized("未登录")
+	}
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		return err
+	}
+	in := RenewItemInput{Periods: 1}
+	if r.ContentLength > 0 {
+		if err := httpx.DecodeJSON(w, r, h.maxBodyBytes, &in); err != nil {
+			return err
+		}
+	}
+	item, err := h.svc.RenewItem(r.Context(), uid, id, in, r.URL.Query().Get("today"))
 	if err != nil {
 		return err
 	}

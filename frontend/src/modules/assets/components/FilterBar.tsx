@@ -16,6 +16,7 @@ import { DatePicker } from '@/components/DatePicker';
 import { Select } from '@/components/Select';
 import { Tooltip } from '@/components/Tooltip';
 import {
+  PRICING_MODE_LABELS,
   RETIRE_REASON_LABELS,
   SORT_OPTIONS,
   buildCategorySelectOptions,
@@ -23,6 +24,7 @@ import {
   type AssetItemQuery,
   type AssetTag,
   type ItemStatus,
+  type PricingMode,
   type RetireReason,
   type SortBy,
   type ViewMode,
@@ -70,12 +72,20 @@ const RETIRE_REASON_FILTER_OPTIONS = [
   })),
 ];
 
+const PRICING_MODE_FILTER_OPTIONS = [
+  { value: '', label: '全部计价' },
+  ...(Object.entries(PRICING_MODE_LABELS) as [PricingMode, string][]).map(([k, label]) => ({
+    value: k,
+    label,
+  })),
+];
+
 const WARRANTY_FILTER_OPTIONS = [
   { value: '', label: '全部' },
-  { value: 'active', label: '保修中（> 30 天）' },
-  { value: 'expiring_soon', label: '30 天内到期' },
-  { value: 'expired', label: '已过保 / 已过期' },
-  { value: 'none', label: '未设置保修' },
+  { value: 'active', label: '正常（保修中 / 续费正常）' },
+  { value: 'expiring_soon', label: '临近到期 / 即将续费' },
+  { value: 'expired', label: '已过保 / 已到期' },
+  { value: 'none', label: '未设置保修/周期' },
 ];
 
 interface FilterBarProps {
@@ -168,6 +178,7 @@ export function FilterBar({
   const hasAnyFilter =
     Boolean(query.q) ||
     Boolean(query.category_id) ||
+    Boolean(query.pricing_mode) ||
     Boolean(query.status) ||
     Boolean(query.retire_reason) ||
     activeAdvancedCount > 0;
@@ -366,6 +377,15 @@ export function FilterBar({
             ariaLabel="按分类筛选"
           />
         )}
+
+        <Select
+          value={query.pricing_mode ?? ''}
+          onChange={(v) => onChangeQuery({ pricing_mode: v as PricingMode | '' })}
+          options={PRICING_MODE_FILTER_OPTIONS}
+          searchable={false}
+          className="min-w-[120px]"
+          ariaLabel="按计价方式筛选"
+        />
 
         <div className="yd-segment-scroll text-xs">
           {(
@@ -593,9 +613,9 @@ export function FilterBar({
               </div>
             </div>
 
-            {/* Warranty status */}
+            {/* Warranty / Billing status */}
             <div className="space-y-1">
-              <div className="font-medium text-zinc-600">保修 / 保质期状态</div>
+              <div className="font-medium text-zinc-600">保修 / 续费状态</div>
               <Select
                 value={query.warranty_status ?? ''}
                 onChange={(v) => onChangeQuery({ warranty_status: v as WarrantyStatus | '' })}
