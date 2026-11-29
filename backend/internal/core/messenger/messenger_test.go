@@ -435,6 +435,88 @@ func TestSymmetricCapabilitiesAndCustomPushEndpoint(t *testing.T) {
 	}
 	tgMu.Unlock()
 
+	// 4a-2. Standard endpoint rejects Feishu nested object JSON (no cross-protocol guessing)
+	nestedReq := httptest.NewRequest(http.MethodPost, "/api/v1/messenger/push/1/alerts?key="+apiKeyResp.PlainKey, strings.NewReader(`{"msg_type":"text","content":{"text":"Disk 90%"}}`))
+	nestedReq.Header.Set("Content-Type", "application/json")
+	nestedRec := httptest.NewRecorder()
+	r.ServeHTTP(nestedRec, nestedReq)
+	if nestedRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on standard endpoint for nested content object, got %d %s", nestedRec.Code, nestedRec.Body.String())
+	}
+
+	// 4a-3. Explicit Feishu / Discord / Slack compatibility endpoints follow native protocols & responses
+	feishuEP, err := svc.CreatePushEndpoint(ctx, 1, messenger.UpsertPushEndpointInput{
+		Name:             "Feishu Bridge",
+		Slug:             "feishu-bridge",
+		PayloadFormat:    messenger.PushFormatFeishu,
+		TargetMode:       "selected",
+		TargetChannelIDs: []int64{barkCh.ID},
+		Enabled:          true,
+	})
+	if err != nil || feishuEP.PayloadFormat != messenger.PushFormatFeishu {
+		t.Fatalf("CreatePushEndpoint feishu failed: ep=%+v err=%v", feishuEP, err)
+	}
+	discordEP, err := svc.CreatePushEndpoint(ctx, 1, messenger.UpsertPushEndpointInput{
+		Name:             "Discord Bridge",
+		Slug:             "discord-bridge",
+		PayloadFormat:    messenger.PushFormatDiscord,
+		TargetMode:       "selected",
+		TargetChannelIDs: []int64{barkCh.ID},
+		Enabled:          true,
+	})
+	if err != nil || discordEP.PayloadFormat != messenger.PushFormatDiscord {
+		t.Fatalf("CreatePushEndpoint discord failed: ep=%+v err=%v", discordEP, err)
+	}
+	slackEP, err := svc.CreatePushEndpoint(ctx, 1, messenger.UpsertPushEndpointInput{
+		Name:             "Slack Bridge",
+		Slug:             "slack-bridge",
+		PayloadFormat:    messenger.PushFormatSlack,
+		TargetMode:       "selected",
+		TargetChannelIDs: []int64{barkCh.ID},
+		Enabled:          true,
+	})
+	if err != nil || slackEP.PayloadFormat != messenger.PushFormatSlack {
+		t.Fatalf("CreatePushEndpoint slack failed: ep=%+v err=%v", slackEP, err)
+	}
+
+	compatKeyResp, err := authSvc.CreateAPIKey(ctx, 1, auth.UpsertAPIKeyInput{
+		Name:    "Compat Bridges",
+		Enabled: true,
+		Policies: []auth.PolicyRule{
+			{Permission: messenger.PermissionPush, Resources: []string{"feishu-bridge", "discord-bridge", "slack-bridge"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey compat: %v", err)
+	}
+
+	feishuReq := httptest.NewRequest(http.MethodPost, "/api/v1/messenger/push/1/feishu-bridge?key="+compatKeyResp.PlainKey+"&title=Ignored", strings.NewReader(`{"msg_type":"text","content":{"text":"Disk 90%"}}`))
+	feishuReq.Header.Set("Content-Type", "application/json")
+	feishuRec := httptest.NewRecorder()
+	r.ServeHTTP(feishuRec, feishuReq)
+	if feishuRec.Code != http.StatusOK || !strings.Contains(feishuRec.Body.String(), `"code":0`) {
+		t.Fatalf("Feishu endpoint failed: %d %s", feishuRec.Code, feishuRec.Body.String())
+	}
+	if len(barkDriver.sent) != 2 || barkDriver.sent[1].Title != "" || barkDriver.sent[1].Content != "Disk 90%" {
+		t.Fatalf("expected Feishu message without query title, got %+v", barkDriver.sent)
+	}
+
+	discordReq := httptest.NewRequest(http.MethodPost, "/api/v1/messenger/push/1/discord-bridge?key="+compatKeyResp.PlainKey, strings.NewReader(`{"embeds":[{"title":"Release","description":"v1.0"}]}`))
+	discordReq.Header.Set("Content-Type", "application/json")
+	discordRec := httptest.NewRecorder()
+	r.ServeHTTP(discordRec, discordReq)
+	if discordRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for native Discord webhook, got %d %s", discordRec.Code, discordRec.Body.String())
+	}
+
+	slackReq := httptest.NewRequest(http.MethodPost, "/api/v1/messenger/push/1/slack-bridge?key="+compatKeyResp.PlainKey, strings.NewReader(`{"text":"Slack hello"}`))
+	slackReq.Header.Set("Content-Type", "application/json")
+	slackRec := httptest.NewRecorder()
+	r.ServeHTTP(slackRec, slackReq)
+	if slackRec.Code != http.StatusOK || slackRec.Body.String() != "ok" {
+		t.Fatalf("expected 200 plain text 'ok' for Slack webhook, got %d %q", slackRec.Code, slackRec.Body.String())
+	}
+
 	// 4b. Same API key rejected on "nas" endpoint (403)
 	deniedReq := httptest.NewRequest(http.MethodPost, "/api/v1/messenger/push/1/nas", strings.NewReader(`{"content":"hi"}`))
 	deniedReq.Header.Set("Authorization", "Bearer "+apiKeyResp.PlainKey)

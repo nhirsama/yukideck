@@ -117,6 +117,7 @@ export type {
 export type {
   ConfigField as DriverConfigField,
   DriverInfo,
+  PushFormatInfo,
   ChannelView as Channel,
   UpsertChannelInput as UpsertChannelPayload,
   PushEndpointView as PushEndpoint,
@@ -134,6 +135,7 @@ import type {
 } from './generated/auth.gen';
 import type {
   DriverInfo,
+  PushFormatInfo,
   ChannelView as Channel,
   UpsertChannelInput as UpsertChannelPayload,
   PushEndpointView as PushEndpoint,
@@ -181,6 +183,7 @@ export const coreApi = {
 
   // Core Messenger Infrastructure
   listDrivers: () => request<{ drivers: DriverInfo[] }>('/api/v1/messenger/drivers'),
+  listPushFormats: () => request<{ formats: PushFormatInfo[] }>('/api/v1/messenger/push-formats'),
   listChannels: (capability?: Capability) => {
     const q = capability ? `?capability=${capability}` : '';
     return request<{ channels: Channel[] }>(`/api/v1/messenger/channels${q}`);

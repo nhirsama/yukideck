@@ -58,11 +58,21 @@ type ChannelView struct {
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
+// PushFormatInfo describes a push endpoint compatibility protocol so the frontend can render options dynamically.
+type PushFormatInfo struct {
+	Key         string `json:"key"`
+	DisplayName string `json:"display_name"`
+	Description string `json:"description"`
+	ExampleJSON string `json:"example_json"`
+	SupportsGET bool   `json:"supports_get"`
+}
+
 type PushEndpointView struct {
 	ID               int64      `json:"id"`
 	Name             string     `json:"name"`
 	Slug             string     `json:"slug"`
 	PushURL          string     `json:"push_url"`
+	PayloadFormat    string     `json:"payload_format"`
 	TargetMode       string     `json:"target_mode" tstype:"'default' | 'selected'"`
 	TargetChannelIDs []int64    `json:"target_channel_ids"`
 	Enabled          bool       `json:"enabled"`
@@ -84,6 +94,7 @@ type UpsertChannelInput struct {
 type UpsertPushEndpointInput struct {
 	Name             string  `json:"name"`
 	Slug             string  `json:"slug"`
+	PayloadFormat    string  `json:"payload_format,omitempty"`
 	TargetMode       string  `json:"target_mode" tstype:"'default' | 'selected'"`
 	TargetChannelIDs []int64 `json:"target_channel_ids"`
 	Enabled          bool    `json:"enabled"`

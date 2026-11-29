@@ -420,6 +420,10 @@ func (s *Service) Send(ctx context.Context, userID int64, targetChannelIDs []int
 
 // --- Custom Push Endpoints ---
 
+func (s *Service) PushFormats() []PushFormatInfo {
+	return ListPushFormats()
+}
+
 func (s *Service) ListPushEndpoints(ctx context.Context, userID int64) ([]PushEndpointView, error) {
 	recs, err := s.store.ListPushEndpoints(ctx, userID)
 	if err != nil {
@@ -433,7 +437,7 @@ func (s *Service) ListPushEndpoints(ctx context.Context, userID int64) ([]PushEn
 }
 
 func (s *Service) CreatePushEndpoint(ctx context.Context, userID int64, in UpsertPushEndpointInput) (*PushEndpointView, error) {
-	slug, err := s.validatePushEndpointInput(ctx, userID, 0, in)
+	slug, payloadFormat, err := s.validatePushEndpointInput(ctx, userID, 0, in)
 	if err != nil {
 		return nil, err
 	}
@@ -441,6 +445,7 @@ func (s *Service) CreatePushEndpoint(ctx context.Context, userID int64, in Upser
 		UserID:           userID,
 		Name:             strings.TrimSpace(in.Name),
 		Slug:             slug,
+		PayloadFormat:    payloadFormat,
 		TargetMode:       in.TargetMode,
 		TargetChannelIDs: in.TargetChannelIDs,
 		Enabled:          in.Enabled,
@@ -453,7 +458,7 @@ func (s *Service) CreatePushEndpoint(ctx context.Context, userID int64, in Upser
 }
 
 func (s *Service) UpdatePushEndpoint(ctx context.Context, userID, id int64, in UpsertPushEndpointInput) (*PushEndpointView, error) {
-	slug, err := s.validatePushEndpointInput(ctx, userID, id, in)
+	slug, payloadFormat, err := s.validatePushEndpointInput(ctx, userID, id, in)
 	if err != nil {
 		return nil, err
 	}
@@ -462,6 +467,7 @@ func (s *Service) UpdatePushEndpoint(ctx context.Context, userID, id int64, in U
 		UserID:           userID,
 		Name:             strings.TrimSpace(in.Name),
 		Slug:             slug,
+		PayloadFormat:    payloadFormat,
 		TargetMode:       in.TargetMode,
 		TargetChannelIDs: in.TargetChannelIDs,
 		Enabled:          in.Enabled,
@@ -483,15 +489,11 @@ func (s *Service) DeletePushEndpoint(ctx context.Context, userID, id int64) erro
 	return nil
 }
 
-func (s *Service) DispatchPushEndpoint(ctx context.Context, userID int64, slug string, msg Message) ([]DeliveryResult, error) {
+func (s *Service) ResolveActivePushEndpoint(ctx context.Context, userID int64, slug string) (*PushEndpointRecord, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
 		return nil, httpx.NotFound("无效的推送终结点")
 	}
-	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Content) == "" {
-		return nil, httpx.BadRequest("推送内容不能为空（请提供 title 或 content）")
-	}
-
 	ep, err := s.store.GetPushEndpointBySlug(ctx, userID, slug)
 	if err != nil {
 		return nil, httpx.Internal("查询推送终结点失败", err)
@@ -499,7 +501,19 @@ func (s *Service) DispatchPushEndpoint(ctx context.Context, userID int64, slug s
 	if ep == nil || !ep.Enabled {
 		return nil, httpx.NotFound("推送终结点不存在或已停用")
 	}
+	if ep.PayloadFormat == "" {
+		ep.PayloadFormat = PushFormatStandard
+	}
+	return ep, nil
+}
 
+func (s *Service) DispatchResolvedPushEndpoint(ctx context.Context, ep *PushEndpointRecord, msg Message) ([]DeliveryResult, error) {
+	if ep == nil || !ep.Enabled {
+		return nil, httpx.NotFound("推送终结点不存在或已停用")
+	}
+	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Content) == "" {
+		return nil, httpx.BadRequest("推送内容不能为空（请提供有效的消息内容）")
+	}
 	var targetIDs []int64
 	if ep.TargetMode == "selected" {
 		targetIDs = ep.TargetChannelIDs
@@ -510,6 +524,14 @@ func (s *Service) DispatchPushEndpoint(ctx context.Context, userID int64, slug s
 	}
 	_ = s.store.TouchPushEndpointCalled(ctx, ep.ID)
 	return results, nil
+}
+
+func (s *Service) DispatchPushEndpoint(ctx context.Context, userID int64, slug string, msg Message) ([]DeliveryResult, error) {
+	ep, err := s.ResolveActivePushEndpoint(ctx, userID, slug)
+	if err != nil {
+		return nil, err
+	}
+	return s.DispatchResolvedPushEndpoint(ctx, ep, msg)
 }
 
 // --- Inbound Webhook ---
@@ -565,31 +587,35 @@ func (s *Service) HandleWebhook(ctx context.Context, driverType string, channelI
 
 // --- Helpers ---
 
-func (s *Service) validatePushEndpointInput(ctx context.Context, userID, excludeID int64, in UpsertPushEndpointInput) (string, error) {
+func (s *Service) validatePushEndpointInput(ctx context.Context, userID, excludeID int64, in UpsertPushEndpointInput) (string, string, error) {
 	if strings.TrimSpace(in.Name) == "" {
-		return "", httpx.BadRequest("推送终结点名称不能为空")
+		return "", "", httpx.BadRequest("推送终结点名称不能为空")
 	}
 	slug := strings.ToLower(strings.TrimSpace(in.Slug))
 	if !slugPattern.MatchString(slug) {
-		return "", httpx.BadRequest("终结点标识须为 1~64 位小写字母、数字、- 或 _，且以字母或数字开头")
+		return "", "", httpx.BadRequest("终结点标识须为 1~64 位小写字母、数字、- 或 _，且以字母或数字开头")
+	}
+	payloadFormat, err := normalizePushFormat(in.PayloadFormat)
+	if err != nil {
+		return "", "", err
 	}
 	existing, err := s.store.GetPushEndpointBySlug(ctx, userID, slug)
 	if err != nil {
-		return "", httpx.Internal("校验终结点标识失败", err)
+		return "", "", httpx.Internal("校验终结点标识失败", err)
 	}
 	if existing != nil && existing.ID != excludeID {
-		return "", httpx.Conflict("该终结点标识已存在: " + slug)
+		return "", "", httpx.Conflict("该终结点标识已存在: " + slug)
 	}
 	if in.TargetMode != "default" && in.TargetMode != "selected" {
-		return "", httpx.BadRequest("target_mode 必须为 default 或 selected")
+		return "", "", httpx.BadRequest("target_mode 必须为 default 或 selected")
 	}
 	if in.TargetMode == "selected" {
 		if len(in.TargetChannelIDs) == 0 {
-			return "", httpx.BadRequest("选择指定渠道模式时，至少需要勾选一个具备发送能力的渠道")
+			return "", "", httpx.BadRequest("选择指定渠道模式时，至少需要勾选一个具备发送能力的渠道")
 		}
 		outboundChannels, err := s.ListChannels(ctx, userID, CapOutbound)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		validSet := make(map[int64]struct{}, len(outboundChannels))
 		for _, ch := range outboundChannels {
@@ -597,11 +623,11 @@ func (s *Service) validatePushEndpointInput(ctx context.Context, userID, exclude
 		}
 		for _, id := range in.TargetChannelIDs {
 			if _, ok := validSet[id]; !ok {
-				return "", httpx.BadRequest(fmt.Sprintf("渠道 #%d 不存在或未启用发送能力 (outbound)", id))
+				return "", "", httpx.BadRequest(fmt.Sprintf("渠道 #%d 不存在或未启用发送能力 (outbound)", id))
 			}
 		}
 	}
-	return slug, nil
+	return slug, payloadFormat, nil
 }
 
 func (s *Service) syncInboundHook(ctx context.Context, driver Driver, rec ChannelRecord, cfg map[string]any) string {
@@ -658,11 +684,16 @@ func (s *Service) toChannelView(rec ChannelRecord, driver Driver, warning string
 }
 
 func (s *Service) toPushEndpointView(rec PushEndpointRecord) PushEndpointView {
+	format := rec.PayloadFormat
+	if format == "" {
+		format = PushFormatStandard
+	}
 	return PushEndpointView{
 		ID:               rec.ID,
 		Name:             rec.Name,
 		Slug:             rec.Slug,
 		PushURL:          fmt.Sprintf("%s/api/v1/messenger/push/%d/%s", s.publicBaseURL, rec.UserID, rec.Slug),
+		PayloadFormat:    format,
 		TargetMode:       rec.TargetMode,
 		TargetChannelIDs: rec.TargetChannelIDs,
 		Enabled:          rec.Enabled,

@@ -28,6 +28,7 @@ func NewHandler(svc *Service, maxBodyBytes int64, logger *slog.Logger) *Handler 
 // RegisterProtectedRoutes mounts session-only channel & push endpoint management APIs at /api/v1/messenger.
 func (h *Handler) RegisterProtectedRoutes(r chi.Router) {
 	r.Get("/drivers", httpx.Handle(h.logger, h.listDrivers))
+	r.Get("/push-formats", httpx.Handle(h.logger, h.listPushFormats))
 
 	r.Get("/channels", httpx.Handle(h.logger, h.listChannels))
 	r.Post("/channels", httpx.Handle(h.logger, h.createChannel))
@@ -56,6 +57,11 @@ func (h *Handler) RegisterPublicWebhookRoutes(r chi.Router) {
 
 func (h *Handler) listDrivers(w http.ResponseWriter, _ *http.Request) error {
 	httpx.JSON(w, http.StatusOK, map[string]any{"drivers": h.svc.Drivers()})
+	return nil
+}
+
+func (h *Handler) listPushFormats(w http.ResponseWriter, _ *http.Request) error {
+	httpx.JSON(w, http.StatusOK, map[string]any{"formats": h.svc.PushFormats()})
 	return nil
 }
 
@@ -213,7 +219,7 @@ func (h *Handler) deletePushEndpoint(w http.ResponseWriter, r *http.Request) err
 	return nil
 }
 
-// handleNormalizedPush accepts GET query params, POST JSON, or POST Form with common field aliases.
+// handleNormalizedPush resolves the target push endpoint and dispatches using its configured protocol adapter.
 func (h *Handler) handleNormalizedPush(w http.ResponseWriter, r *http.Request) error {
 	userID, ok := auth.UserID(r.Context())
 	if !ok {
@@ -228,55 +234,25 @@ func (h *Handler) handleNormalizedPush(w http.ResponseWriter, r *http.Request) e
 	}
 	endpoint := chi.URLParam(r, "endpoint")
 
-	msg := Message{
-		Title:   strings.TrimSpace(r.URL.Query().Get("title")),
-		Content: firstNonEmpty(r.URL.Query().Get("content"), r.URL.Query().Get("text"), r.URL.Query().Get("body"), r.URL.Query().Get("msg")),
-	}
-
-	if r.Method == http.MethodPost {
-		ct := strings.ToLower(r.Header.Get("Content-Type"))
-		switch {
-		case strings.Contains(ct, "application/json") || ct == "":
-			if r.ContentLength != 0 {
-				var body struct {
-					Title   string `json:"title"`
-					Content string `json:"content"`
-					Text    string `json:"text"`
-					Body    string `json:"body"`
-					Msg     string `json:"msg"`
-				}
-				if err := httpx.DecodeJSON(w, r, h.maxBodyBytes, &body); err != nil {
-					return err
-				}
-				if body.Title != "" {
-					msg.Title = strings.TrimSpace(body.Title)
-				}
-				if c := firstNonEmpty(body.Content, body.Text, body.Body, body.Msg); c != "" {
-					msg.Content = c
-				}
-			}
-		case strings.Contains(ct, "application/x-www-form-urlencoded"):
-			r.Body = http.MaxBytesReader(w, r.Body, h.maxBodyBytes)
-			if err := r.ParseForm(); err != nil {
-				return httpx.BadRequest("表单解析失败")
-			}
-			if t := strings.TrimSpace(r.PostForm.Get("title")); t != "" {
-				msg.Title = t
-			}
-			if c := firstNonEmpty(r.PostForm.Get("content"), r.PostForm.Get("text"), r.PostForm.Get("body"), r.PostForm.Get("msg")); c != "" {
-				msg.Content = c
-			}
-		}
-	}
-
-	results, err := h.svc.DispatchPushEndpoint(r.Context(), userID, endpoint, msg)
+	ep, err := h.svc.ResolveActivePushEndpoint(r.Context(), userID, endpoint)
 	if err != nil {
 		return err
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"deliveries": results,
-	})
+	adapter, ok := getPushFormatAdapter(ep.PayloadFormat)
+	if !ok {
+		return httpx.Internal("推送终结点协议配置无效", nil)
+	}
+
+	msg, err := adapter.parse(w, r, h.maxBodyBytes)
+	if err != nil {
+		return err
+	}
+
+	results, err := h.svc.DispatchResolvedPushEndpoint(r.Context(), ep, msg)
+	if err != nil {
+		return err
+	}
+	adapter.writeResponse(w, r, results)
 	return nil
 }
 
@@ -301,13 +277,4 @@ func parseIDParam(r *http.Request, name string) (int64, error) {
 		return 0, httpx.BadRequest("无效的资源 ID")
 	}
 	return id, nil
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
 }

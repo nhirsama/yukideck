@@ -32,6 +32,7 @@ type PushEndpointRecord struct {
 	UserID           int64
 	Name             string
 	Slug             string
+	PayloadFormat    string // "standard" | "feishu" | "dingtalk" | "wecom" | "discord" | "slack"
 	TargetMode       string // "default" | "selected"
 	TargetChannelIDs []int64
 	Enabled          bool
@@ -87,11 +88,16 @@ func toPushEndpointRecord(r sqlcgen.PushEndpoint) PushEndpointRecord {
 	if targetIDs == nil {
 		targetIDs = []int64{}
 	}
+	format := r.PayloadFormat
+	if format == "" {
+		format = PushFormatStandard
+	}
 	return PushEndpointRecord{
 		ID:               r.ID,
 		UserID:           r.UserID,
 		Name:             r.Name,
 		Slug:             r.Slug,
+		PayloadFormat:    format,
 		TargetMode:       r.TargetMode,
 		TargetChannelIDs: targetIDs,
 		Enabled:          r.Enabled,
@@ -235,10 +241,15 @@ func (s *PGStore) CreatePushEndpoint(ctx context.Context, rec PushEndpointRecord
 	if targetIDs == nil {
 		targetIDs = []int64{}
 	}
+	format := rec.PayloadFormat
+	if format == "" {
+		format = PushFormatStandard
+	}
 	row, err := s.q.CreatePushEndpoint(ctx, sqlcgen.CreatePushEndpointParams{
 		UserID:           rec.UserID,
 		Name:             rec.Name,
 		Slug:             rec.Slug,
+		PayloadFormat:    format,
 		TargetMode:       rec.TargetMode,
 		TargetChannelIds: targetIDs,
 		Enabled:          rec.Enabled,
@@ -255,11 +266,16 @@ func (s *PGStore) UpdatePushEndpoint(ctx context.Context, rec PushEndpointRecord
 	if targetIDs == nil {
 		targetIDs = []int64{}
 	}
+	format := rec.PayloadFormat
+	if format == "" {
+		format = PushFormatStandard
+	}
 	row, err := s.q.UpdatePushEndpoint(ctx, sqlcgen.UpdatePushEndpointParams{
 		UserID:           rec.UserID,
 		ID:               rec.ID,
 		Name:             rec.Name,
 		Slug:             rec.Slug,
+		PayloadFormat:    format,
 		TargetMode:       rec.TargetMode,
 		TargetChannelIds: targetIDs,
 		Enabled:          rec.Enabled,

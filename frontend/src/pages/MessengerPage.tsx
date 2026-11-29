@@ -1,15 +1,22 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Copy,
   KeyRound,
+  Pause,
+  Play,
   Plus,
   Send,
   Trash2,
+  Webhook,
+  X,
 } from 'lucide-react';
 import { LoadingState } from '@/components/LoadingState';
 import { Select } from '@/components/Select';
@@ -21,10 +28,12 @@ import {
   type Channel,
   type DriverInfo,
   type PushEndpoint,
+  type PushFormatInfo,
   type UpsertChannelPayload,
   type UpsertPushEndpointPayload,
 } from '@/core/api';
 import { useAuth } from '@/core/auth';
+import { formatDateTimeInTimezone, getActiveUserTimezone } from '@/core/timezone';
 
 type TabKey = 'channels' | 'push-endpoints';
 type CapFilter = 'all' | Capability;
@@ -377,6 +386,22 @@ function ChannelForm({
   );
 }
 
+function formatPushTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return formatDateTimeInTimezone(d, getActiveUserTimezone());
+}
+
+function prettyJSON(raw?: string): string {
+  if (!raw) return '';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
 function PushEndpointsSection() {
   const qc = useQueryClient();
   const { user } = useAuth();
@@ -389,6 +414,20 @@ function PushEndpointsSection() {
     queryFn: () => coreApi.listChannels('outbound'),
   });
   const outboundChannels = outboundData?.channels ?? [];
+  const channelNameMap = useMemo(
+    () => new Map(outboundChannels.map((c) => [c.id, c.name])),
+    [outboundChannels],
+  );
+
+  const { data: formatsData } = useQuery({
+    queryKey: ['messenger', 'push-formats'],
+    queryFn: coreApi.listPushFormats,
+  });
+  const pushFormats = formatsData?.formats ?? [];
+  const formatMap = useMemo(
+    () => new Map(pushFormats.map((f) => [f.key, f])),
+    [pushFormats],
+  );
 
   const { data: endpointsData, isLoading } = useQuery({
     queryKey: ['messenger', 'push-endpoints'],
@@ -396,9 +435,27 @@ function PushEndpointsSection() {
   });
   const endpoints = endpointsData?.endpoints ?? [];
 
+  const toggleEnabledMut = useMutation({
+    mutationFn: (ep: PushEndpoint) =>
+      coreApi.updatePushEndpoint(ep.id, {
+        name: ep.name,
+        slug: ep.slug,
+        payload_format: ep.payload_format || 'standard',
+        target_mode: ep.target_mode,
+        target_channel_ids: ep.target_channel_ids,
+        enabled: !ep.enabled,
+      }),
+    onSuccess: (res) => {
+      void qc.invalidateQueries({ queryKey: ['messenger', 'push-endpoints'] });
+      showToast(res.endpoint.enabled ? '推送终结点已启用' : '推送终结点已停用');
+    },
+    onError: (err: Error) => showToast(`操作失败：${err.message}`, 'error'),
+  });
+
   const deleteMut = useMutation({
     mutationFn: (id: number) => coreApi.deletePushEndpoint(id),
-    onSuccess: () => {
+    onSuccess: (_, id) => {
+      setEditing((cur) => (cur && cur !== 'new' && cur.id === id ? null : cur));
       void qc.invalidateQueries({ queryKey: ['messenger', 'push-endpoints'] });
       void qc.invalidateQueries({ queryKey: ['auth', 'api-keys', 'schema'] });
       showToast('推送终结点已删除');
@@ -417,6 +474,8 @@ function PushEndpointsSection() {
     }
   };
 
+  const editingId = editing && editing !== 'new' ? editing.id : null;
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -430,29 +489,42 @@ function PushEndpointsSection() {
           </Link>
           <button
             type="button"
-            onClick={() => setEditing('new')}
+            onClick={() => setEditing((cur) => (cur === 'new' ? null : 'new'))}
             className="yd-btn-primary"
           >
-            <Plus className="h-3.5 w-3.5" />
-            新建终结点
+            {editing === 'new' ? (
+              <>
+                <ChevronUp className="h-3.5 w-3.5" />
+                收起新建
+              </>
+            ) : (
+              <>
+                <Plus className="h-3.5 w-3.5" />
+                新建终结点
+              </>
+            )}
           </button>
         </div>
       </div>
 
-      {editing && (
-        <PushEndpointForm
-          userID={user?.id ?? 0}
-          outboundChannels={outboundChannels}
-          initial={editing === 'new' ? null : editing}
-          onClose={() => setEditing(null)}
-          onSaved={() => {
-            const isNew = editing === 'new';
-            setEditing(null);
-            void qc.invalidateQueries({ queryKey: ['messenger', 'push-endpoints'] });
-            void qc.invalidateQueries({ queryKey: ['auth', 'api-keys', 'schema'] });
-            showToast(isNew ? '推送终结点已创建' : '推送终结点已保存');
-          }}
-        />
+      {/* Inline Create Card (above list, matching APIKeysPanel) */}
+      {editing === 'new' && (
+        <div className="yd-card border-sky-200/90 shadow-[0_4px_16px_rgba(14,165,233,0.06)] p-4 sm:p-5">
+          <PushEndpointForm
+            key="new"
+            userID={user?.id ?? 0}
+            outboundChannels={outboundChannels}
+            formats={pushFormats}
+            initial={null}
+            onClose={() => setEditing(null)}
+            onSaved={() => {
+              setEditing(null);
+              void qc.invalidateQueries({ queryKey: ['messenger', 'push-endpoints'] });
+              void qc.invalidateQueries({ queryKey: ['auth', 'api-keys', 'schema'] });
+              showToast('推送终结点已创建');
+            }}
+          />
+        </div>
       )}
 
       {isLoading ? (
@@ -464,87 +536,196 @@ function PushEndpointsSection() {
       ) : (
         <div className="space-y-3">
           {endpoints.map((ep) => {
-            const curlSnippet = `curl -X POST "${ep.push_url}" -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '{"title":"通知","content":"Hello from YukiDeck"}'`;
-            const queryTemplate = `${ep.push_url}?key=YOUR_API_KEY&title=通知&content=Hello`;
+            const isEditingThis = editingId === ep.id;
+            const fmt = formatMap.get(ep.payload_format || 'standard');
+            const isCompat = Boolean(ep.payload_format && ep.payload_format !== 'standard');
+            const exampleJSON = fmt?.example_json || '{"title":"通知","content":"Hello from YukiDeck"}';
+            const curlSnippet = isCompat
+              ? `curl -X POST "${ep.push_url}?key=YOUR_API_KEY" -H "Content-Type: application/json" -d '${exampleJSON}'`
+              : `curl -X POST "${ep.push_url}" -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '${exampleJSON}'`;
+            const queryTemplate =
+              fmt?.supports_get === false
+                ? `${ep.push_url}?key=YOUR_API_KEY`
+                : `${ep.push_url}?key=YOUR_API_KEY&title=通知&content=Hello`;
+            const targetSummary =
+              ep.target_mode === 'default'
+                ? '默认出站渠道'
+                : ep.target_channel_ids
+                    .map((id) => channelNameMap.get(id) ?? `渠道 #${id}`)
+                    .join('、') || '指定渠道';
+            const lastCalled = formatPushTime(ep.last_called_at);
+
             return (
-              <div key={ep.id} className="yd-card p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-medium text-zinc-800 mr-0.5">{ep.name}</span>
-                    <span className="yd-badge yd-badge-neutral">
-                      {ep.target_mode === 'default'
-                        ? '默认出站'
-                        : `${ep.target_channel_ids.length} 个指定渠道`}
-                    </span>
-                    {!ep.enabled && <span className="yd-badge yd-badge-amber">已停用</span>}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setEditing(ep)}
-                      className="yd-btn-secondary"
-                    >
-                      编辑
-                    </button>
-                    <Tooltip content="删除">
+              <div
+                key={ep.id}
+                className={`yd-card overflow-hidden transition-all ${
+                  isEditingThis
+                    ? 'border-sky-200/90 shadow-[0_4px_16px_rgba(14,165,233,0.06)]'
+                    : ''
+                }`}
+              >
+                <div className={`p-4 space-y-3 transition-colors ${isEditingThis ? 'bg-sky-50/30' : ''}`}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[13.5px] font-medium text-zinc-900 mr-0.5">
+                          {ep.name}
+                        </span>
+                        {ep.enabled ? (
+                          <span className="yd-badge yd-badge-emerald">启用中</span>
+                        ) : (
+                          <span className="yd-badge yd-badge-amber">已停用</span>
+                        )}
+                        {isCompat && (
+                          <span className="yd-badge yd-badge-sky">
+                            <Webhook className="h-3 w-3" />
+                            {fmt?.display_name ?? ep.payload_format}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-zinc-400">
+                        <span className="truncate max-w-full">
+                          目标：<span className="text-zinc-600">{targetSummary}</span>
+                        </span>
+                        {lastCalled && (
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <Clock className="h-3 w-3 text-zinc-300" />
+                            <span>最近调用：</span>
+                            <span className="font-mono text-zinc-500">{lastCalled}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
-                          if (window.confirm(`确定删除推送终结点「${ep.name}」吗？`)) {
-                            deleteMut.mutate(ep.id);
-                          }
-                        }}
-                        className="yd-btn-danger-icon"
+                        onClick={() => setEditing(isEditingThis ? null : ep)}
+                        className={
+                          isEditingThis
+                            ? 'inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100/70'
+                            : 'yd-btn-secondary px-2.5 py-1.5 text-xs'
+                        }
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {isEditingThis ? (
+                          <>
+                            <ChevronUp className="h-3.5 w-3.5" />
+                            收起
+                          </>
+                        ) : (
+                          '编辑'
+                        )}
                       </button>
-                    </Tooltip>
+                      <Tooltip content={ep.enabled ? '停用' : '启用'}>
+                        <button
+                          type="button"
+                          disabled={toggleEnabledMut.isPending}
+                          onClick={() => toggleEnabledMut.mutate(ep)}
+                          className="yd-btn-icon"
+                          aria-label={ep.enabled ? '停用' : '启用'}
+                        >
+                          {ep.enabled ? (
+                            <Pause className="h-3.5 w-3.5" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </Tooltip>
+                      <Tooltip content="删除">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`确定删除推送终结点「${ep.name}」吗？`)) {
+                              deleteMut.mutate(ep.id);
+                            }
+                          }}
+                          className="yd-btn-danger-icon"
+                          aria-label="删除"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </Tooltip>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg bg-[#f7f9fc] border border-zinc-200/70 px-3 py-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="rounded bg-white border border-zinc-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-500 shrink-0">
+                        {fmt?.supports_get === false ? 'POST' : 'GET / POST'}
+                      </span>
+                      <span className="font-mono text-xs text-zinc-600 break-all select-all">
+                        {ep.push_url}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-end sm:justify-start gap-1 shrink-0 pt-1.5 border-t border-zinc-200/60 sm:pt-0 sm:border-0">
+                      <button
+                        type="button"
+                        onClick={() => void copyText(`url-${ep.id}`, ep.push_url)}
+                        className="yd-btn-ghost py-1 px-2 text-[11px]"
+                      >
+                        {copiedId === `url-${ep.id}` ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        路径
+                      </button>
+                      <Tooltip
+                        content={
+                          fmt?.supports_get === false
+                            ? '复制带 ?key= 的直填 Webhook URL'
+                            : '复制带 ?key= 的 GET 请求模板'
+                        }
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void copyText(`query-${ep.id}`, queryTemplate)}
+                          className="yd-btn-ghost py-1 px-2 text-[11px]"
+                        >
+                          {copiedId === `query-${ep.id}` ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          ?key
+                        </button>
+                      </Tooltip>
+                      <button
+                        type="button"
+                        onClick={() => void copyText(`curl-${ep.id}`, curlSnippet)}
+                        className="yd-btn-ghost py-1 px-2 text-[11px]"
+                      >
+                        {copiedId === `curl-${ep.id}` ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        curl
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2 rounded-lg bg-[#f7f9fc] border border-zinc-200/65 px-3 py-2">
-                  <span className="font-mono text-xs text-zinc-600 break-all select-all">
-                    {ep.push_url}
-                  </span>
-                  <div className="flex items-center justify-end sm:justify-start gap-1 shrink-0 pt-1 border-t border-zinc-200/60 sm:pt-0 sm:border-0">
-                    <button
-                      type="button"
-                      onClick={() => void copyText(`url-${ep.id}`, ep.push_url)}
-                      className="yd-btn-ghost py-1 px-2 text-[11px]"
-                    >
-                      {copiedId === `url-${ep.id}` ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      路径
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void copyText(`query-${ep.id}`, queryTemplate)}
-                      className="yd-btn-ghost py-1 px-2 text-[11px]"
-                    >
-                      {copiedId === `query-${ep.id}` ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      ?key
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void copyText(`curl-${ep.id}`, curlSnippet)}
-                      className="yd-btn-ghost py-1 px-2 text-[11px]"
-                    >
-                      {copiedId === `curl-${ep.id}` ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      curl
-                    </button>
+                {/* Inline Edit Panel (attached directly beneath the card) */}
+                {isEditingThis && (
+                  <div className="border-t border-zinc-200/75 bg-[#fbfcfe] p-4 sm:p-5">
+                    <PushEndpointForm
+                      key={ep.id}
+                      inline
+                      userID={user?.id ?? 0}
+                      outboundChannels={outboundChannels}
+                      formats={pushFormats}
+                      initial={ep}
+                      onClose={() => setEditing(null)}
+                      onSaved={() => {
+                        setEditing(null);
+                        void qc.invalidateQueries({ queryKey: ['messenger', 'push-endpoints'] });
+                        void qc.invalidateQueries({ queryKey: ['auth', 'api-keys', 'schema'] });
+                        showToast('推送终结点已保存');
+                      }}
+                    />
                   </div>
-                </div>
+                )}
               </div>
             );
           })}
@@ -555,24 +736,53 @@ function PushEndpointsSection() {
 }
 
 function PushEndpointForm({
+  inline = false,
   userID,
   outboundChannels,
+  formats,
   initial,
   onClose,
   onSaved,
 }: {
+  inline?: boolean;
   userID: number;
   outboundChannels: Channel[];
+  formats: PushFormatInfo[];
   initial: PushEndpoint | null;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const [name, setName] = useState(initial?.name ?? '');
   const [slug, setSlug] = useState(initial?.slug ?? '');
+  const [payloadFormat, setPayloadFormat] = useState(initial?.payload_format || 'standard');
+  const [compatOpen, setCompatOpen] = useState(
+    Boolean(initial?.payload_format && initial.payload_format !== 'standard'),
+  );
   const [targetMode, setTargetMode] = useState<'default' | 'selected'>(initial?.target_mode ?? 'default');
   const [selectedIDs, setSelectedIDs] = useState<number[]>(initial?.target_channel_ids ?? []);
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+  const [copiedExample, setCopiedExample] = useState(false);
   const [error, setError] = useState('');
+
+  const availableFormats: PushFormatInfo[] =
+    formats.length > 0
+      ? formats
+      : [
+          {
+            key: 'standard',
+            display_name: '标准格式',
+            description: 'YukiDeck 原生协议，支持 GET Query 与 POST 扁平 JSON / Form / 纯文本',
+            example_json: '{"title":"通知","content":"Hello from YukiDeck"}',
+            supports_get: true,
+          },
+        ];
+
+  const selectedFormat = availableFormats.find((f) => f.key === payloadFormat) ?? availableFormats[0];
+  const isCompatFormat = payloadFormat !== 'standard';
+  const formattedExample = useMemo(
+    () => prettyJSON(selectedFormat?.example_json),
+    [selectedFormat?.example_json],
+  );
 
   const saveMut = useMutation({
     mutationFn: (payload: UpsertPushEndpointPayload) =>
@@ -588,9 +798,14 @@ function PushEndpointForm({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (targetMode === 'selected' && selectedIDs.length === 0) {
+      setError('选择指定渠道模式时，请至少勾选一个出站渠道');
+      return;
+    }
     saveMut.mutate({
-      name,
+      name: name.trim(),
       slug: slug.trim().toLowerCase(),
+      payload_format: payloadFormat,
       target_mode: targetMode,
       target_channel_ids: targetMode === 'selected' ? selectedIDs : [],
       enabled,
@@ -598,19 +813,20 @@ function PushEndpointForm({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="yd-card p-4 sm:p-5 space-y-4">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-medium text-zinc-800">
-          {initial ? '编辑推送终结点' : '新建推送终结点'}
-        </h3>
-        <button type="button" onClick={onClose} className="yd-btn-ghost">
-          取消
-        </button>
-      </div>
+    <form onSubmit={handleSubmit} className="space-y-5">
+      {!inline && (
+        <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+          <h3 className="text-sm font-medium text-zinc-800">新建推送终结点</h3>
+          <button type="button" onClick={onClose} className="yd-btn-icon" aria-label="关闭">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {error && <div className="yd-notice-error">{error}</div>}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      {/* Section 1: Basic Info */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <label className="block space-y-1.5">
           <span className="yd-label">名称</span>
           <input
@@ -624,74 +840,248 @@ function PushEndpointForm({
 
         <label className="block space-y-1.5">
           <span className="yd-label">路径标识 (slug)</span>
-          <input
-            required
-            value={slug}
-            onChange={(e) => setSlug(e.target.value.toLowerCase())}
-            pattern="^[a-z0-9][a-z0-9_-]{0,63}$"
-            placeholder="例如：default、alert、nas"
-            className="yd-input font-mono"
-          />
-          <span className="block text-[11px] text-zinc-400 font-mono">
-            /api/v1/messenger/push/{userID || '{uid}'}/{slug || '{slug}'}
-          </span>
+          <div className="flex items-stretch rounded-lg border border-zinc-200/90 bg-white overflow-hidden transition-colors hover:border-zinc-300/90 focus-within:border-sky-300 focus-within:ring-2 focus-within:ring-sky-500/12">
+            <span className="inline-flex items-center bg-[#f8fafc] border-r border-zinc-200/80 px-2.5 font-mono text-xs text-zinc-400 select-none shrink-0">
+              /push/{userID || '{uid}'}/
+            </span>
+            <input
+              required
+              value={slug}
+              onChange={(e) => setSlug(e.target.value.toLowerCase())}
+              pattern="^[a-z0-9][a-z0-9_-]{0,63}$"
+              placeholder="alert"
+              className="w-full min-w-0 bg-transparent px-2.5 py-2 font-mono text-sm text-zinc-800 placeholder:text-zinc-400 focus:outline-none"
+            />
+          </div>
         </label>
       </div>
 
-      <div className="space-y-2">
+      {/* Section 2: Target Routing (StorageSettingsPanel-style selectable cards) */}
+      <div className="space-y-2.5">
         <span className="yd-label">转发目标</span>
-        <div className="flex flex-wrap gap-4 text-xs text-zinc-700">
-          <label className="inline-flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="radio"
-              checked={targetMode === 'default'}
-              onChange={() => setTargetMode('default')}
-            />
-            默认出站渠道
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <label
+            className={`cursor-pointer rounded-xl border p-3.5 transition-all ${
+              targetMode === 'default'
+                ? 'border-sky-300 bg-sky-50/40 ring-1 ring-sky-200/70'
+                : 'border-zinc-200/80 bg-white hover:border-zinc-300'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <input
+                type="radio"
+                name={`target_mode_${initial?.id ?? 'new'}`}
+                checked={targetMode === 'default'}
+                onChange={() => setTargetMode('default')}
+              />
+              <span className="text-[13px] font-medium text-zinc-800">默认出站渠道</span>
+            </div>
+            <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
+              自动转发到「消息渠道」中设为默认的出站渠道。
+            </p>
           </label>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="radio"
-              checked={targetMode === 'selected'}
-              onChange={() => setTargetMode('selected')}
-            />
-            指定渠道（可多选）
+
+          <label
+            className={`cursor-pointer rounded-xl border p-3.5 transition-all ${
+              targetMode === 'selected'
+                ? 'border-sky-300 bg-sky-50/40 ring-1 ring-sky-200/70'
+                : 'border-zinc-200/80 bg-white hover:border-zinc-300'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <input
+                type="radio"
+                name={`target_mode_${initial?.id ?? 'new'}`}
+                checked={targetMode === 'selected'}
+                onChange={() => setTargetMode('selected')}
+              />
+              <span className="text-[13px] font-medium text-zinc-800">指定渠道</span>
+            </div>
+            <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
+              按需勾选 1 个或多个具备发送能力的渠道进行扇出。
+            </p>
           </label>
         </div>
 
         {targetMode === 'selected' && (
-          <div className="yd-panel-subtle p-3 space-y-2">
+          <div className="rounded-xl border border-zinc-200/75 bg-[#f8fafc] p-3 space-y-2">
+            <div className="text-[11px] font-medium text-zinc-500">
+              选择目标出站渠道（已选 {selectedIDs.length} 项）
+            </div>
             {outboundChannels.length === 0 ? (
-              <div className="text-xs text-zinc-400">暂无可用发送渠道，请先添加。</div>
+              <div className="text-xs text-zinc-400 py-1">暂无可用发送渠道，请先在「消息渠道」中添加。</div>
             ) : (
-              outboundChannels.map((ch) => (
-                <label key={ch.id} className="flex items-center gap-2 text-xs text-zinc-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={selectedIDs.includes(ch.id)}
-                    onChange={() => toggleID(ch.id)}
-                  />
-                  <span>{ch.name}</span>
-                  <span className="text-zinc-400">({ch.type})</span>
-                </label>
-              ))
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {outboundChannels.map((ch) => {
+                  const checked = selectedIDs.includes(ch.id);
+                  return (
+                    <label
+                      key={ch.id}
+                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs cursor-pointer transition-colors ${
+                        checked
+                          ? 'border-sky-200 bg-sky-50/50 text-sky-900'
+                          : 'border-zinc-200/75 bg-white text-zinc-700 hover:border-sky-200'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleID(ch.id)}
+                      />
+                      <span className="font-medium truncate">{ch.name}</span>
+                      <span className="ml-auto font-mono text-[10px] text-zinc-400 shrink-0">
+                        {ch.type}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
       </div>
 
-      <label className="inline-flex items-center gap-2 text-xs text-zinc-700 cursor-pointer">
-        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-        启用
-      </label>
+      {/* Section 3: Collapsible Compatibility Protocol Picker */}
+      <div className="rounded-xl border border-zinc-200/80 bg-white overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setCompatOpen((v) => !v)}
+          className="w-full flex items-center justify-between gap-3 px-3.5 py-3 text-left hover:bg-[#f8fafc]/80 transition-colors"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={`h-7 w-7 rounded-lg flex items-center justify-center shrink-0 transition-colors ${
+                isCompatFormat ? 'bg-sky-50 text-sky-600' : 'bg-[#f3f6fa] text-zinc-500'
+              }`}
+            >
+              <Webhook className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-zinc-800">兼容性配置</div>
+              <div className="text-[11px] text-zinc-400 truncate">
+                将终结点切换为飞书、钉钉、企业微信、Discord 或 Slack 原生 Webhook 协议
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className={`yd-badge ${isCompatFormat ? 'yd-badge-sky' : 'yd-badge-neutral'}`}>
+              {selectedFormat?.display_name ?? payloadFormat}
+            </span>
+            <ChevronDown
+              className={`h-4 w-4 text-zinc-400 transition-transform duration-150 ${
+                compatOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </div>
+        </button>
 
-      <div className="flex justify-end gap-2 pt-1">
-        <button type="button" onClick={onClose} className="yd-btn-secondary">
-          取消
-        </button>
-        <button type="submit" disabled={saveMut.isPending} className="yd-btn-primary">
-          {saveMut.isPending ? '保存中...' : '保存'}
-        </button>
+        {compatOpen && (
+          <div className="border-t border-zinc-100 bg-[#f8fafc]/60 p-3.5 space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {availableFormats.map((fmt) => {
+                const active = payloadFormat === fmt.key;
+                return (
+                  <button
+                    key={fmt.key}
+                    type="button"
+                    onClick={() => {
+                      setPayloadFormat(fmt.key);
+                      setCopiedExample(false);
+                    }}
+                    className={`flex flex-col items-start gap-1 rounded-xl border px-3 py-2.5 text-left transition-all ${
+                      active
+                        ? 'border-sky-300 bg-sky-50/50 ring-1 ring-sky-200/70'
+                        : 'border-zinc-200/80 bg-white hover:border-zinc-300'
+                    }`}
+                  >
+                    <div className="w-full flex items-center justify-between gap-1.5">
+                      <span
+                        className={`text-xs font-medium truncate ${
+                          active ? 'text-sky-900' : 'text-zinc-800'
+                        }`}
+                      >
+                        {fmt.display_name}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0 font-mono text-[10px] shrink-0 ${
+                          active
+                            ? 'bg-sky-100/80 text-sky-700'
+                            : 'bg-[#f3f6fa] text-zinc-400'
+                        }`}
+                      >
+                        {fmt.supports_get ? 'GET/POST' : 'POST'}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[10px] text-zinc-400">{fmt.key}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {selectedFormat && (
+              <div className="rounded-lg border border-zinc-200/75 bg-white p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-zinc-500">{selectedFormat.description}</span>
+                  {formattedExample && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(formattedExample);
+                        setCopiedExample(true);
+                        setTimeout(() => setCopiedExample(false), 1500);
+                      }}
+                      className="yd-btn-ghost py-0.5 px-2 text-[11px] shrink-0"
+                    >
+                      {copiedExample ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedExample ? '已复制' : '复制示例'}
+                    </button>
+                  )}
+                </div>
+                {formattedExample && (
+                  <pre className="rounded-lg border border-zinc-200/65 bg-[#f8fafc] px-3 py-2 font-mono text-[11px] leading-relaxed text-zinc-600 overflow-x-auto">
+                    {formattedExample}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer (matching APIKeysPanel + GeneralSettingsPanel switch) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-zinc-200/70">
+        <label className="inline-flex items-center gap-2.5 text-xs text-zinc-700 cursor-pointer select-none">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enabled}
+            aria-label="启用该终结点"
+            onClick={() => setEnabled((v) => !v)}
+            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40 ${
+              enabled ? 'bg-sky-500' : 'bg-zinc-200'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ${
+                enabled ? 'translate-x-4' : 'translate-x-0'
+              }`}
+            />
+          </button>
+          <span>启用该终结点</span>
+        </label>
+
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={onClose} className="yd-btn-secondary">
+            取消
+          </button>
+          <button type="submit" disabled={saveMut.isPending} className="yd-btn-primary">
+            {saveMut.isPending ? '保存中...' : initial ? '保存更改' : '创建终结点'}
+          </button>
+        </div>
       </div>
     </form>
   );

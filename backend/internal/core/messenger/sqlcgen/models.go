@@ -33,6 +33,7 @@ type PushEndpoint struct {
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	Slug             string
+	PayloadFormat    string
 }
 
 type User struct {

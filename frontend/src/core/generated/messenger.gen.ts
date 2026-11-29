@@ -58,11 +58,22 @@ export interface ChannelView {
   created_at: string;
   updated_at: string;
 }
+/**
+ * PushFormatInfo describes a push endpoint compatibility protocol so the frontend can render options dynamically.
+ */
+export interface PushFormatInfo {
+  key: string;
+  display_name: string;
+  description: string;
+  example_json: string;
+  supports_get: boolean;
+}
 export interface PushEndpointView {
   id: number /* int64 */;
   name: string;
   slug: string;
   push_url: string;
+  payload_format: string;
   target_mode: 'default' | 'selected';
   target_channel_ids: number /* int64 */[];
   enabled: boolean;
@@ -82,6 +93,7 @@ export interface UpsertChannelInput {
 export interface UpsertPushEndpointInput {
   name: string;
   slug: string;
+  payload_format?: string;
   target_mode: 'default' | 'selected';
   target_channel_ids: number /* int64 */[];
   enabled: boolean;
