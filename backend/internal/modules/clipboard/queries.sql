@@ -77,3 +77,51 @@ WHERE id = $1
 -- name: PurgeExpiredItems :execrows
 DELETE FROM clipboard_items
 WHERE expires_at <= $1;
+
+-- name: GetVault :one
+SELECT * FROM clipboard_vaults WHERE user_id = $1;
+
+-- name: CreateVault :one
+INSERT INTO clipboard_vaults (user_id, vault_id, format, salt, wrapped_key, key_digest)
+VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING *;
+
+-- name: RewrapVault :one
+UPDATE clipboard_vaults SET salt = $1, wrapped_key = $2, revision = revision+1
+WHERE user_id = $3 AND vault_id = $4 AND revision = $5 AND key_digest = $6 RETURNING *;
+
+-- name: ListVaultPage :many
+SELECT * FROM clipboard_vault_items
+WHERE user_id = $1 AND vault_id = $2 AND id > sqlc.arg(after_id) AND expires_at > now()
+ORDER BY id LIMIT 8;
+
+-- name: GetVaultItem :one
+SELECT * FROM clipboard_vault_items WHERE user_id=$1 AND vault_id=$2 AND id=$3 AND expires_at > now();
+
+-- name: CreateVaultItem :one
+INSERT INTO clipboard_vault_items (user_id,vault_id,id,sealed,expires_at)
+SELECT v.user_id,v.vault_id,sqlc.arg(id)::text,sqlc.arg(sealed)::bytea,sqlc.arg(expires_at)::timestamptz
+FROM clipboard_vaults v WHERE v.user_id=$1 AND v.vault_id=$2
+ON CONFLICT DO NOTHING RETURNING *;
+
+-- name: SaveVaultItem :one
+UPDATE clipboard_vault_items SET sealed=$1,version=version+1,updated_at=now()
+WHERE user_id=$2 AND vault_id=$3 AND id=$4 AND version=$5 AND expires_at > now() RETURNING *;
+
+-- name: PatchVaultItem :one
+UPDATE clipboard_vault_items SET starred=coalesce(sqlc.narg(star)::boolean,starred),
+expires_at=coalesce(sqlc.narg(expiry)::timestamptz,expires_at)
+WHERE user_id=$1 AND vault_id=$2 AND id=$3 AND expires_at > now() RETURNING *;
+
+-- name: DeleteVaultItem :execrows
+DELETE FROM clipboard_vault_items WHERE user_id=$1 AND vault_id=$2 AND id=$3 AND expires_at > now();
+
+-- name: ReorderVaultItems :exec
+UPDATE clipboard_vault_items i SET sort_order = ordering.position::integer
+FROM unnest(sqlc.arg(ids)::text[]) WITH ORDINALITY AS ordering(item_id, position)
+WHERE i.user_id=$1 AND i.vault_id=$2 AND i.id=ordering.item_id AND i.expires_at > now();
+
+-- name: PurgeVaultItems :execrows
+DELETE FROM clipboard_vault_items WHERE expires_at <= $1;
+
+-- name: ResetVault :execrows
+DELETE FROM clipboard_vaults WHERE user_id=$1 AND vault_id=$2 AND revision=$3;

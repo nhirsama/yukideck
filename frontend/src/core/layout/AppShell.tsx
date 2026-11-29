@@ -329,7 +329,10 @@ export function AppShell() {
               <Outlet />
             </Suspense>
           </div>
-          {!location.pathname.startsWith('/clipboard/') && (
+          {!(
+            location.pathname.startsWith('/clipboard/') &&
+            location.pathname !== '/clipboard/vault'
+          ) && (
             <footer className="mt-auto pt-12 pb-2 flex items-center justify-center gap-3 text-[11.5px] text-zinc-300 select-none">
               <span className="h-px w-16 sm:w-28 bg-zinc-200/80" />
               <span>已经到底啦</span>

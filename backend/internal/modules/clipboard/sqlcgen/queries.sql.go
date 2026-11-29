@@ -54,6 +54,81 @@ func (q *Queries) CreateItem(ctx context.Context, arg CreateItemParams) (Clipboa
 	return i, err
 }
 
+const createVault = `-- name: CreateVault :one
+INSERT INTO clipboard_vaults (user_id, vault_id, format, salt, wrapped_key, key_digest)
+VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING user_id, vault_id, format, salt, wrapped_key, key_digest, revision
+`
+
+type CreateVaultParams struct {
+	UserID     int64
+	VaultID    string
+	Format     int32
+	Salt       []byte
+	WrappedKey []byte
+	KeyDigest  []byte
+}
+
+func (q *Queries) CreateVault(ctx context.Context, arg CreateVaultParams) (ClipboardVault, error) {
+	row := q.db.QueryRow(ctx, createVault,
+		arg.UserID,
+		arg.VaultID,
+		arg.Format,
+		arg.Salt,
+		arg.WrappedKey,
+		arg.KeyDigest,
+	)
+	var i ClipboardVault
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.Format,
+		&i.Salt,
+		&i.WrappedKey,
+		&i.KeyDigest,
+		&i.Revision,
+	)
+	return i, err
+}
+
+const createVaultItem = `-- name: CreateVaultItem :one
+INSERT INTO clipboard_vault_items (user_id,vault_id,id,sealed,expires_at)
+SELECT v.user_id,v.vault_id,$3::text,$4::bytea,$5::timestamptz
+FROM clipboard_vaults v WHERE v.user_id=$1 AND v.vault_id=$2
+ON CONFLICT DO NOTHING RETURNING user_id, vault_id, id, sealed, version, starred, sort_order, created_at, updated_at, expires_at
+`
+
+type CreateVaultItemParams struct {
+	UserID    int64
+	VaultID   string
+	ID        string
+	Sealed    []byte
+	ExpiresAt time.Time
+}
+
+func (q *Queries) CreateVaultItem(ctx context.Context, arg CreateVaultItemParams) (ClipboardVaultItem, error) {
+	row := q.db.QueryRow(ctx, createVaultItem,
+		arg.UserID,
+		arg.VaultID,
+		arg.ID,
+		arg.Sealed,
+		arg.ExpiresAt,
+	)
+	var i ClipboardVaultItem
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.ID,
+		&i.Sealed,
+		&i.Version,
+		&i.Starred,
+		&i.SortOrder,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
 const deleteItem = `-- name: DeleteItem :execrows
 DELETE FROM clipboard_items
 WHERE id = $1
@@ -67,6 +142,24 @@ type DeleteItemParams struct {
 
 func (q *Queries) DeleteItem(ctx context.Context, arg DeleteItemParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteItem, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteVaultItem = `-- name: DeleteVaultItem :execrows
+DELETE FROM clipboard_vault_items WHERE user_id=$1 AND vault_id=$2 AND id=$3 AND expires_at > now()
+`
+
+type DeleteVaultItemParams struct {
+	UserID  int64
+	VaultID string
+	ID      string
+}
+
+func (q *Queries) DeleteVaultItem(ctx context.Context, arg DeleteVaultItemParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteVaultItem, arg.UserID, arg.VaultID, arg.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -124,6 +217,53 @@ func (q *Queries) GetMinSortOrder(ctx context.Context, arg GetMinSortOrderParams
 	return min_sort, err
 }
 
+const getVault = `-- name: GetVault :one
+SELECT user_id, vault_id, format, salt, wrapped_key, key_digest, revision FROM clipboard_vaults WHERE user_id = $1
+`
+
+func (q *Queries) GetVault(ctx context.Context, userID int64) (ClipboardVault, error) {
+	row := q.db.QueryRow(ctx, getVault, userID)
+	var i ClipboardVault
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.Format,
+		&i.Salt,
+		&i.WrappedKey,
+		&i.KeyDigest,
+		&i.Revision,
+	)
+	return i, err
+}
+
+const getVaultItem = `-- name: GetVaultItem :one
+SELECT user_id, vault_id, id, sealed, version, starred, sort_order, created_at, updated_at, expires_at FROM clipboard_vault_items WHERE user_id=$1 AND vault_id=$2 AND id=$3 AND expires_at > now()
+`
+
+type GetVaultItemParams struct {
+	UserID  int64
+	VaultID string
+	ID      string
+}
+
+func (q *Queries) GetVaultItem(ctx context.Context, arg GetVaultItemParams) (ClipboardVaultItem, error) {
+	row := q.db.QueryRow(ctx, getVaultItem, arg.UserID, arg.VaultID, arg.ID)
+	var i ClipboardVaultItem
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.ID,
+		&i.Sealed,
+		&i.Version,
+		&i.Starred,
+		&i.SortOrder,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
 const listActiveItems = `-- name: ListActiveItems :many
 SELECT id, user_id, content, byte_size, starred, sort_order, version, expires_at, created_at, updated_at
 FROM clipboard_items
@@ -168,6 +308,87 @@ func (q *Queries) ListActiveItems(ctx context.Context, arg ListActiveItemsParams
 	return items, nil
 }
 
+const listVaultPage = `-- name: ListVaultPage :many
+SELECT user_id, vault_id, id, sealed, version, starred, sort_order, created_at, updated_at, expires_at FROM clipboard_vault_items
+WHERE user_id = $1 AND vault_id = $2 AND id > $3 AND expires_at > now()
+ORDER BY id LIMIT 8
+`
+
+type ListVaultPageParams struct {
+	UserID  int64
+	VaultID string
+	AfterID string
+}
+
+func (q *Queries) ListVaultPage(ctx context.Context, arg ListVaultPageParams) ([]ClipboardVaultItem, error) {
+	rows, err := q.db.Query(ctx, listVaultPage, arg.UserID, arg.VaultID, arg.AfterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClipboardVaultItem{}
+	for rows.Next() {
+		var i ClipboardVaultItem
+		if err := rows.Scan(
+			&i.UserID,
+			&i.VaultID,
+			&i.ID,
+			&i.Sealed,
+			&i.Version,
+			&i.Starred,
+			&i.SortOrder,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const patchVaultItem = `-- name: PatchVaultItem :one
+UPDATE clipboard_vault_items SET starred=coalesce($4::boolean,starred),
+expires_at=coalesce($5::timestamptz,expires_at)
+WHERE user_id=$1 AND vault_id=$2 AND id=$3 AND expires_at > now() RETURNING user_id, vault_id, id, sealed, version, starred, sort_order, created_at, updated_at, expires_at
+`
+
+type PatchVaultItemParams struct {
+	UserID  int64
+	VaultID string
+	ID      string
+	Star    *bool
+	Expiry  *time.Time
+}
+
+func (q *Queries) PatchVaultItem(ctx context.Context, arg PatchVaultItemParams) (ClipboardVaultItem, error) {
+	row := q.db.QueryRow(ctx, patchVaultItem,
+		arg.UserID,
+		arg.VaultID,
+		arg.ID,
+		arg.Star,
+		arg.Expiry,
+	)
+	var i ClipboardVaultItem
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.ID,
+		&i.Sealed,
+		&i.Version,
+		&i.Starred,
+		&i.SortOrder,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
 const purgeExpiredItems = `-- name: PurgeExpiredItems :execrows
 DELETE FROM clipboard_items
 WHERE expires_at <= $1
@@ -179,6 +400,126 @@ func (q *Queries) PurgeExpiredItems(ctx context.Context, expiresAt time.Time) (i
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const purgeVaultItems = `-- name: PurgeVaultItems :execrows
+DELETE FROM clipboard_vault_items WHERE expires_at <= $1
+`
+
+func (q *Queries) PurgeVaultItems(ctx context.Context, expiresAt time.Time) (int64, error) {
+	result, err := q.db.Exec(ctx, purgeVaultItems, expiresAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reorderVaultItems = `-- name: ReorderVaultItems :exec
+UPDATE clipboard_vault_items i SET sort_order = ordering.position::integer
+FROM unnest($3::text[]) WITH ORDINALITY AS ordering(item_id, position)
+WHERE i.user_id=$1 AND i.vault_id=$2 AND i.id=ordering.item_id AND i.expires_at > now()
+`
+
+type ReorderVaultItemsParams struct {
+	UserID  int64
+	VaultID string
+	Ids     []string
+}
+
+func (q *Queries) ReorderVaultItems(ctx context.Context, arg ReorderVaultItemsParams) error {
+	_, err := q.db.Exec(ctx, reorderVaultItems, arg.UserID, arg.VaultID, arg.Ids)
+	return err
+}
+
+const resetVault = `-- name: ResetVault :execrows
+DELETE FROM clipboard_vaults WHERE user_id=$1 AND vault_id=$2 AND revision=$3
+`
+
+type ResetVaultParams struct {
+	UserID   int64
+	VaultID  string
+	Revision int64
+}
+
+func (q *Queries) ResetVault(ctx context.Context, arg ResetVaultParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resetVault, arg.UserID, arg.VaultID, arg.Revision)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const rewrapVault = `-- name: RewrapVault :one
+UPDATE clipboard_vaults SET salt = $1, wrapped_key = $2, revision = revision+1
+WHERE user_id = $3 AND vault_id = $4 AND revision = $5 AND key_digest = $6 RETURNING user_id, vault_id, format, salt, wrapped_key, key_digest, revision
+`
+
+type RewrapVaultParams struct {
+	Salt       []byte
+	WrappedKey []byte
+	UserID     int64
+	VaultID    string
+	Revision   int64
+	KeyDigest  []byte
+}
+
+func (q *Queries) RewrapVault(ctx context.Context, arg RewrapVaultParams) (ClipboardVault, error) {
+	row := q.db.QueryRow(ctx, rewrapVault,
+		arg.Salt,
+		arg.WrappedKey,
+		arg.UserID,
+		arg.VaultID,
+		arg.Revision,
+		arg.KeyDigest,
+	)
+	var i ClipboardVault
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.Format,
+		&i.Salt,
+		&i.WrappedKey,
+		&i.KeyDigest,
+		&i.Revision,
+	)
+	return i, err
+}
+
+const saveVaultItem = `-- name: SaveVaultItem :one
+UPDATE clipboard_vault_items SET sealed=$1,version=version+1,updated_at=now()
+WHERE user_id=$2 AND vault_id=$3 AND id=$4 AND version=$5 AND expires_at > now() RETURNING user_id, vault_id, id, sealed, version, starred, sort_order, created_at, updated_at, expires_at
+`
+
+type SaveVaultItemParams struct {
+	Sealed  []byte
+	UserID  int64
+	VaultID string
+	ID      string
+	Version int64
+}
+
+func (q *Queries) SaveVaultItem(ctx context.Context, arg SaveVaultItemParams) (ClipboardVaultItem, error) {
+	row := q.db.QueryRow(ctx, saveVaultItem,
+		arg.Sealed,
+		arg.UserID,
+		arg.VaultID,
+		arg.ID,
+		arg.Version,
+	)
+	var i ClipboardVaultItem
+	err := row.Scan(
+		&i.UserID,
+		&i.VaultID,
+		&i.ID,
+		&i.Sealed,
+		&i.Version,
+		&i.Starred,
+		&i.SortOrder,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ExpiresAt,
+	)
+	return i, err
 }
 
 const updateItemContentForce = `-- name: UpdateItemContentForce :one

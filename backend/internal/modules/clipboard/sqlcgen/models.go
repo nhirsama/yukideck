@@ -35,6 +35,29 @@ type ClipboardItem struct {
 	UpdatedAt time.Time
 }
 
+type ClipboardVault struct {
+	UserID     int64
+	VaultID    string
+	Format     int32
+	Salt       []byte
+	WrappedKey []byte
+	KeyDigest  []byte
+	Revision   int64
+}
+
+type ClipboardVaultItem struct {
+	UserID    int64
+	VaultID   string
+	ID        string
+	Sealed    []byte
+	Version   int64
+	Starred   bool
+	SortOrder int32
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	ExpiresAt time.Time
+}
+
 type User struct {
 	ID              int64
 	OidcSub         string

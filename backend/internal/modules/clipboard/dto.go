@@ -77,3 +77,48 @@ type ClipboardEvent struct {
 	FetchRequired bool           `json:"fetch_required,omitempty"`
 	Item          *ClipboardItem `json:"item,omitempty"`
 }
+
+// Vault envelope v1: binary fields use standard base64. WrappedKey and Sealed
+// are 12-byte IV || AES-GCM ciphertext (including its 16-byte authentication tag).
+type VaultEnvelope struct {
+	VaultID    string `json:"vault_id"`
+	Format     int32  `json:"format"`
+	Salt       string `json:"salt"`
+	WrappedKey string `json:"wrapped_key"`
+	KeyDigest  string `json:"key_digest"`
+	Revision   int64  `json:"revision"`
+}
+
+type VaultState struct {
+	Vault    *VaultEnvelope `json:"vault" tstype:"VaultEnvelope | null"`
+	MaxBytes int64          `json:"max_bytes"`
+}
+
+type VaultItem struct {
+	ID        string    `json:"id"`
+	Sealed    string    `json:"sealed"`
+	Version   int64     `json:"version"`
+	Starred   bool      `json:"starred"`
+	SortOrder int32     `json:"sort_order"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type VaultPage struct {
+	Items []VaultItem `json:"items"`
+}
+
+type VaultWrite struct {
+	Sealed          string `json:"sealed"`
+	ExpectedVersion int64  `json:"expected_version"`
+}
+
+type VaultPatch struct {
+	Starred   *bool   `json:"starred,omitempty"`
+	ExpiresAt *string `json:"expires_at,omitempty"`
+}
+
+type VaultOrder struct {
+	IDs []string `json:"ids"`
+}

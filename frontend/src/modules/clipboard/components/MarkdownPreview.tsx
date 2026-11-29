@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { marked } from 'marked';
+import { Marked, marked } from 'marked';
 import DOMPurify from 'dompurify';
 
 marked.setOptions({
@@ -7,21 +7,27 @@ marked.setOptions({
   breaks: true,
 });
 
+// Drop raw HTML and images during parsing, before any markup reaches a DOM parser.
+const privateMarkdown = new Marked({ gfm: true, breaks: true, renderer: {
+  html: () => '', image: () => '[图片已屏蔽]',
+} });
+
 interface MarkdownPreviewProps {
   content: string;
+  privateMode?: boolean;
   className?: string;
 }
 
-export function MarkdownPreview({ content, className = '' }: MarkdownPreviewProps) {
+export function MarkdownPreview({ content, privateMode = false, className = '' }: MarkdownPreviewProps) {
   const html = useMemo(() => {
     if (!content.trim()) return '';
-    const rendered = marked.parse(content, { async: false });
+    const rendered = (privateMode ? privateMarkdown : marked).parse(content, { async: false });
     const clean = DOMPurify.sanitize(typeof rendered === 'string' ? rendered : '', {
       USE_PROFILES: { html: true },
     });
     // Ensure external links open safely in a new tab.
     return clean.replace(/<a\s+/gi, '<a target="_blank" rel="noopener noreferrer" ');
-  }, [content]);
+  }, [content, privateMode]);
 
   if (!content.trim()) {
     return (

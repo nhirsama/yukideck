@@ -128,3 +128,21 @@ CREATE INDEX IF NOT EXISTS idx_clipboard_items_expires
 - **编辑器内核**：CodeMirror 6，默认启用 Markdown + 常见代码块（JS/TS/Go/Python/JSON/YAML/Bash/SQL/HTML/CSS 等）通用语法高亮，支持行号、自动折行、`Ctrl/Cmd + F` 搜索替换与 `Ctrl/Cmd + S` 立即保存。
 - **Markdown 预览**：使用 `marked` + `DOMPurify` 安全渲染，支持分栏实时联动与移动端单栏切换。
 - **底部状态栏**：字数、行数、当前字节数 / 服务端上限（接近上限高亮提示）与 SSE 实时同步状态。
+
+## 五、末影箱（端到端加密空间）
+
+普通列表「新建文本」旁的「末影箱」进入 `/clipboard/vault`。首次使用需设置主密码、下载离线恢复包并确认已保存。登录同一 OIDC 账号的其他设备只需主密码即可打开。箱内每条文本从创建起默认保存 **30 天**；读取、星标和改写正文不续期，可手动改期。过期过滤与后台清理独立于普通剪切板，不会清理箱钥匙。
+
+### 密文协议 v1
+
+- 客户端生成每箱唯一的随机 32 字节数据密钥。每次写入用 AES-256-GCM，使用新的随机 12 字节 IV 和 16 字节认证标签。序列化为 `base64(IV || ciphertext || tag)`；AAD 是 UTF-8 编码的 JSON 数组：`["yukideck/clipboard-vault",1,"item",vault_id,item_id]`。客户端在加密前生成条目 UUID。
+- 在专用 Worker 内以 Argon2id（v19、64 MiB、3 轮、4 路、随机 16 字节盐）从主密码派生 32 字节包装密钥。用同样的 GCM 格式包装箱钥匙，AAD 中用途为 `"key"`，条目 ID 为空串。服务端保存**一份**包装后的钥匙、盐、格式版本和箱钥匙 SHA-256 指纹。修改密码 / 恢复时仅替换包装及盐，并比较配置版本以拒绝并发覆盖。
+- **离线恢复包是持有者凭据，不是正文备份。** JSON 文件含格式标识、箱 ID 和 Base64 编码的原始箱钥匙，请离线妥善保管。导入时先在本地比对箱标识与钥匙指纹，匹配后才可重设密码。若两者皆遗失，在「忘记主密码」页输入确认文字清空重建。旧恢复包不适用于新箱。
+- 服务端可见账号、条目与箱 ID、密文长度、星标、顺序、时间和版本。正文、摘要和搜索词只在当前标签页内处理，不进 URL、持久存储或通用查询缓存。私密 Markdown 不自动加载图片，不解析用户原始 HTML；箱内不加载站点的外部字体。使用 HTTPS（本地开发可用 localhost）。
+
+### 保存、接口与验证
+
+- 停止输入或按 `Ctrl/Cmd+S` 后，浏览器加密并提交；不订阅或广播 SSE。其他设备需重新打开条目或刷新列表才会取到变更。冲突时保留本地草稿，可另存或显式加载云端版本。离开编辑器会先尝试保存；离开空间、刷新或退出登录后需要重新解锁。
+- `/api/v1/clipboard/vault` 提供配置的读取、创建与改密；`/vault/{box}/items` 下提供按游标分批查询、读写、元数据、删除与排序。`DELETE /vault/{box}?revision=…` 仅清空当前账号且版本匹配的箱。所有操作仅接受 OIDC 浏览器会话，普通剪切板表与事件流不参与。
+- `CLIPBOARD_MAX_BYTES` 仍按正文 UTF-8 字节数计，在服务端另计 IV、认证标签与 JSON/Base64 开销。
+- 前端协议回归：在 `frontend` 运行 `pnpm test:vault`（Node 22.6+）。后端 `go test ./...`；对真实 PostgreSQL 显式提供 `CLIPBOARD_TEST_DATABASE_URL` 后，运行 `go test ./internal/modules/clipboard -run TestVaultPostgres -count=1`。测试仅使用同一事务内新建的随机 schema，完成后回滚。

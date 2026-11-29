@@ -16,6 +16,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   loading: boolean;
   logout: () => Promise<void>;
+  guardLogout: (guard: () => Promise<boolean>) => () => void;
   loginUrl: (next?: string) => string;
   loginModalOpen: boolean;
   loginModalReason: string | null;
@@ -126,7 +127,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const beforeLogout = useRef<(() => Promise<boolean>) | null>(null);
+  const guardLogout = useCallback((guard: () => Promise<boolean>) => {
+    beforeLogout.current = guard;
+    return () => { if (beforeLogout.current === guard) beforeLogout.current = null; };
+  }, []);
+
   const logout = useCallback(async () => {
+    if (beforeLogout.current && !(await beforeLogout.current())) return;
     await coreApi.logout();
     isAuthRef.current = false;
     qc.setQueryData(['core', 'me'], null);
@@ -153,6 +161,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAuthenticated,
         loading: isLoading,
         logout,
+        guardLogout,
         loginUrl: coreApi.loginUrl,
         loginModalOpen,
         loginModalReason,

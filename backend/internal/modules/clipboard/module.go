@@ -18,6 +18,7 @@ type Module struct {
 	module.BaseModule
 	svc     *Service
 	handler *Handler
+	vault   vaultAPI
 }
 
 func New(deps module.Deps) *Module {
@@ -28,6 +29,7 @@ func New(deps module.Deps) *Module {
 	return &Module{
 		svc:     svc,
 		handler: handler,
+		vault:   vaultAPI{store.q, svc.maxBytes, handler.maxBodyBytes},
 	}
 }
 
@@ -46,6 +48,7 @@ func (m *Module) Migrations() fs.FS {
 
 func (m *Module) RegisterRoutes(r chi.Router) {
 	m.handler.RegisterRoutes(r)
+	m.handler.registerVault(r, m.vault)
 }
 
 func (m *Module) RegisterJobs(_ context.Context, sched *scheduler.Engine) error {

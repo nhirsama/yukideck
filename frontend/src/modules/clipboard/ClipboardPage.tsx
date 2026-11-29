@@ -4,25 +4,20 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
-  Check,
-  Clock,
-  Copy,
-  GripVertical,
   History,
   LayoutGrid,
   List,
-  MoreHorizontal,
-  Pencil,
+  LockKeyhole,
   Plus,
   Search,
   Star,
-  Trash2,
   X,
 } from 'lucide-react';
 import { LoadingState } from '@/components/LoadingState';
 import { Select } from '@/components/Select';
 import { Tooltip } from '@/components/Tooltip';
 import { useToast } from '@/components/Toast';
+import { useAuth } from '@/core/auth';
 import { useIsTouchDevice } from '@/core/responsive';
 import { renderDragOverlay, useLiveReorder, useSerialReorder } from '@/core/useLiveReorder';
 import {
@@ -31,8 +26,6 @@ import {
   clipboardApi,
   copyTextToClipboard,
   formatBytes,
-  formatExpiryBadge,
-  formatRelativeTime,
   utf8ByteLength,
   type ClipboardEvent as ClipboardSSEEvent,
   type ClipboardItem,
@@ -41,8 +34,22 @@ import {
   type SortBy,
   type ViewMode,
 } from './api';
+import {
+  ClipboardDragPreview,
+  ClipboardItemActionBar,
+  ClipboardItemCard,
+  ClipboardItemListRow,
+  type ClipboardDisplayItem,
+} from './components/ClipboardItemViews';
 import { ExpiryModal } from './components/ExpiryModal';
+import {
+  reconcilePinnedColumns,
+  serializeHorizontalWaterfall,
+  useWaterfallColumns,
+} from './components/waterfall';
 import { useClipboardEvents } from './realtime';
+import { setVaultHandoff } from './vault/session';
+import { VaultUnlockModal } from './vault/VaultUnlockModal';
 
 const SEARCH_HISTORY_KEY = 'yukideck_clipboard_search_history';
 const VIEW_MODE_KEY = 'yukideck_clipboard_view_mode';
@@ -51,6 +58,19 @@ const SORT_SELECT_OPTIONS = SORT_OPTIONS.map((o) => ({
   value: o.value,
   label: `排序：${o.label}`,
 }));
+
+function toDisplayItem(item: ClipboardItem): ClipboardDisplayItem<number> {
+  return {
+    id: item.id,
+    preview: item.preview,
+    charCount: item.char_count,
+    byteSize: item.byte_size,
+    starred: item.starred,
+    updatedAt: item.updated_at,
+    expiresAt: item.expires_at,
+    pending: item.id <= 0,
+  };
+}
 
 function loadSearchHistory(): string[] {
   try {
@@ -81,56 +101,6 @@ function loadViewMode(): ViewMode {
   }
 }
 
-function useWaterfallColumns(): number {
-  const getCols = () => {
-    if (typeof window === 'undefined') return 3;
-    if (window.innerWidth >= 1024) return 3;
-    if (window.innerWidth >= 640) return 2;
-    return 1;
-  };
-  const [cols, setCols] = useState(getCols);
-  useEffect(() => {
-    const onResize = () => setCols(getCols());
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-  return cols;
-}
-
-function estimateCardWeight(item: ClipboardItem): number {
-  const text = item.preview || '';
-  const rawLines = text.split('\n');
-  let visualLines = 0;
-  for (const line of rawLines) {
-    visualLines += Math.max(1, Math.ceil(line.length / 36));
-    if (visualLines >= 10) {
-      visualLines = 10;
-      break;
-    }
-  }
-  // Base chrome (header + padding + footer) + estimated preview lines
-  return 4 + Math.max(1, visualLines);
-}
-
-/**
- * Horizontal shortest-column-first waterfall distribution (left-to-right across the top,
- * matching natural reading order). Used on initial load / re-entry / filter or column changes.
- */
-function distributeWaterfallHorizontal(items: ClipboardItem[], colCount: number): ClipboardItem[][] {
-  const cols: ClipboardItem[][] = Array.from({ length: colCount }, () => []);
-  const heights: number[] = Array.from({ length: colCount }, () => 0);
-
-  for (const item of items) {
-    let minIdx = 0;
-    for (let i = 1; i < colCount; i++) {
-      if (heights[i] < heights[minIdx]) minIdx = i;
-    }
-    cols[minIdx].push(item);
-    heights[minIdx] += estimateCardWeight(item);
-  }
-  return cols;
-}
-
 function sortItemsLocal(items: ClipboardItem[], query: ClipboardItemQuery): ClipboardItem[] {
   const field = query.sort_by ?? 'manual';
   const dir = query.sort_dir ?? (field === 'manual' || field === 'expires_at' ? 'asc' : 'desc');
@@ -155,6 +125,7 @@ function sortItemsLocal(items: ClipboardItem[], query: ClipboardItemQuery): Clip
 export default function ClipboardPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const { user } = useAuth();
   const { showToast } = useToast();
   const isTouch = useIsTouchDevice();
   const colCount = useWaterfallColumns();
@@ -170,6 +141,7 @@ export default function ClipboardPage() {
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [openMenuId, setOpenMenuId] = useState<number | null>(null);
   const [expiryTarget, setExpiryTarget] = useState<ClipboardItem | null>(null);
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
   // Session-pinned column assignment after drag-drop so cards stay right where dropped
   // without forced cross-column rebalancing until the user re-enters or changes view/sort/filter.
   const [pinnedColIds, setPinnedColIds] = useState<number[][] | null>(null);
@@ -440,6 +412,7 @@ export default function ClipboardPage() {
   // Global Ctrl/Cmd+V quick create when not typing in an input.
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (vaultModalOpen || expiryTarget !== null) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -464,7 +437,7 @@ export default function ClipboardPage() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [maxBytes, createFromPasteMut, showToast]);
+  }, [maxBytes, createFromPasteMut, showToast, vaultModalOpen, expiryTarget]);
 
   const commitSearch = (term: string) => {
     const clean = term.trim();
@@ -515,7 +488,7 @@ export default function ClipboardPage() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (expiryTarget !== null) return;
+      if (expiryTarget !== null || vaultModalOpen) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() !== 'c') return;
 
@@ -559,7 +532,7 @@ export default function ClipboardPage() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [expiryTarget, handleCopyItem]);
+  }, [expiryTarget, vaultModalOpen, handleCopyItem]);
 
   const handleOpenEditor = (id: number) => {
     if (id <= 0) return;
@@ -579,70 +552,14 @@ export default function ClipboardPage() {
 
   // Base waterfall columns: canonical horizontal shortest-column-first initially, or
   // session-pinned columns after manual drag-drop (reconciling any newly added/removed items).
-  const baseWaterfallColumns = useMemo(() => {
-    if (!pinnedColIds || pinnedColIds.length !== colCount) {
-      return distributeWaterfallHorizontal(items, colCount);
-    }
-    const byId = new Map(items.map((it) => [it.id, it]));
-    const seen = new Set<number>();
-    const cols: ClipboardItem[][] = pinnedColIds.map((colIds) => {
-      const col: ClipboardItem[] = [];
-      for (const id of colIds) {
-        const it = byId.get(id);
-        if (it) {
-          col.push(it);
-          seen.add(id);
-        }
-      }
-      return col;
-    });
-    // Place any newly created items (e.g. Ctrl+V / SSE) at the top of the first column
-    // (after starred items if normal) without disturbing existing column assignments.
-    const extras = items.filter((it) => !seen.has(it.id));
-    if (extras.length > 0 && cols.length > 0) {
-      for (const extra of extras.reverse()) {
-        if (extra.starred) {
-          cols[0].unshift(extra);
-        } else {
-          const insertAt = cols[0].findIndex((c) => !c.starred);
-          if (insertAt === -1) cols[0].push(extra);
-          else cols[0].splice(insertAt, 0, extra);
-        }
-      }
-    }
-    return cols;
-  }, [items, colCount, pinnedColIds]);
+  const baseWaterfallColumns = useMemo(
+    () => reconcilePinnedColumns(items, pinnedColIds, colCount, (it) => it.preview || ''),
+    [items, colCount, pinnedColIds],
+  );
 
-  // Exact inverse of horizontal shortest-column-first: sort by (starred DESC, cumulative Y ASC, colIdx ASC).
-  const serializeHorizontalWaterfall = useCallback(
-    (cols: number[][]): number[] => {
-      const byId = new Map(items.map((it) => [it.id, it]));
-      const entries: Array<{
-        id: number;
-        starred: boolean;
-        y: number;
-        colIdx: number;
-        rowIdx: number;
-      }> = [];
-      for (let colIdx = 0; colIdx < cols.length; colIdx++) {
-        let y = 0;
-        const col = cols[colIdx];
-        for (let rowIdx = 0; rowIdx < col.length; rowIdx++) {
-          const id = col[rowIdx];
-          const item = byId.get(id);
-          if (!item) continue;
-          entries.push({ id, starred: item.starred, y, colIdx, rowIdx });
-          y += estimateCardWeight(item);
-        }
-      }
-      entries.sort((a, b) => {
-        if (a.starred !== b.starred) return a.starred ? -1 : 1;
-        if (a.y !== b.y) return a.y - b.y;
-        if (a.colIdx !== b.colIdx) return a.colIdx - b.colIdx;
-        return a.rowIdx - b.rowIdx;
-      });
-      return entries.map((e) => e.id);
-    },
+  const serializeColumns = useCallback(
+    (cols: number[][]): number[] =>
+      serializeHorizontalWaterfall(items, cols, (it) => it.preview || ''),
     [items],
   );
 
@@ -661,7 +578,7 @@ export default function ClipboardPage() {
     enabled: canDrag,
     layout: viewMode === 'card' ? 'waterfall' : 'list',
     columns: baseWaterfallColumns,
-    serializeColumns: serializeHorizontalWaterfall,
+    serializeColumns,
     onCommitColumns: handleCommitWaterfall,
     getGroup: (item) => item.starred,
     canDragItem: (item) => item.id > 0,
@@ -670,115 +587,27 @@ export default function ClipboardPage() {
 
   const waterfallColumns = reorder.orderedColumns;
 
-  const renderActionBar = (item: ClipboardItem, compact = false) => {
-    const menuOpen = openMenuId === item.id;
-    const isCopied = copiedId === item.id;
-    const isPending = item.id <= 0;
-
-    return (
-      <div
-        className={`flex items-center gap-0.5 shrink-0 ${compact ? '' : 'justify-end'}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <Tooltip content={item.starred ? '取消星标' : '星标置顶'}>
-          <button
-            type="button"
-            disabled={isPending}
-            onClick={() => patchMut.mutate({ id: item.id, patch: { starred: !item.starred } })}
-            className={`yd-btn-icon ${
-              item.starred ? 'text-amber-500 hover:bg-amber-50 hover:text-amber-600' : ''
-            }`}
-            aria-label={item.starred ? '取消星标' : '星标置顶'}
-          >
-            <Star className={`h-3.5 w-3.5 ${item.starred ? 'fill-amber-400' : ''}`} />
-          </button>
-        </Tooltip>
-
-        <Tooltip content={isCopied ? '已复制' : '复制全文'}>
-          <button
-            type="button"
-            onClick={() => void handleCopyItem(item)}
-            className={`yd-btn-icon ${
-              isCopied ? 'text-emerald-600 hover:bg-emerald-50 hover:text-emerald-700' : ''
-            }`}
-            aria-label="复制全文"
-          >
-            {isCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          </button>
-        </Tooltip>
-
-        <Tooltip content="编辑">
-          <button
-            type="button"
-            disabled={isPending}
-            onClick={() => handleOpenEditor(item.id)}
-            className="yd-btn-icon"
-            aria-label="编辑"
-          >
-            <Pencil className="h-3.5 w-3.5" />
-          </button>
-        </Tooltip>
-
-        <div className="relative" ref={menuOpen ? menuRef : undefined}>
-          <Tooltip content="更多操作" disabled={menuOpen || isPending}>
-            <button
-              type="button"
-              disabled={isPending}
-              onClick={() => setOpenMenuId(menuOpen ? null : item.id)}
-              className="yd-btn-icon"
-              aria-label="更多操作"
-            >
-              <MoreHorizontal className="h-3.5 w-3.5" />
-            </button>
-          </Tooltip>
-
-          {menuOpen && (
-            <div className="absolute right-0 mt-1.5 w-36 rounded-xl border border-zinc-200/90 bg-white py-1 shadow-lg z-30">
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenuId(null);
-                  setExpiryTarget(item);
-                }}
-                className="w-full px-3 py-1.5 text-left text-xs text-zinc-700 hover:bg-zinc-50 flex items-center gap-2"
-              >
-                <Clock className="h-3.5 w-3.5 text-sky-500 shrink-0" />
-                更改到期时间
-              </button>
-              <div className="my-1 border-t border-zinc-100" />
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenuId(null);
-                  deleteMut.mutate(item.id);
-                }}
-                className="w-full px-3 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 flex items-center gap-2"
-              >
-                <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                删除
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  const renderExpiryBadge = (expiresAt: string) => {
-    const info = formatExpiryBadge(expiresAt);
-    const cls =
-      info.tone === 'red'
-        ? 'yd-badge-red'
-        : info.tone === 'amber'
-          ? 'yd-badge-amber'
-          : 'yd-badge-neutral';
-    return (
-      <span className={`yd-badge ${cls} tabular-nums`}>
-        <Clock className="h-3 w-3" />
-        {info.text}
-      </span>
-    );
-  };
+  const renderActionBar = (item: ClipboardItem, compact = false) => (
+    <ClipboardItemActionBar
+      item={toDisplayItem(item)}
+      compact={compact}
+      isCopied={copiedId === item.id}
+      menuOpen={openMenuId === item.id}
+      menuRef={menuRef}
+      onToggleStar={() => patchMut.mutate({ id: item.id, patch: { starred: !item.starred } })}
+      onCopy={() => void handleCopyItem(item)}
+      onEdit={() => handleOpenEditor(item.id)}
+      onToggleMenu={() => setOpenMenuId(openMenuId === item.id ? null : item.id)}
+      onOpenExpiry={() => {
+        setOpenMenuId(null);
+        setExpiryTarget(item);
+      }}
+      onDelete={() => {
+        setOpenMenuId(null);
+        deleteMut.mutate(item.id);
+      }}
+    />
+  );
 
   const filteredHistory = useMemo(
     () =>
@@ -812,8 +641,16 @@ export default function ClipboardPage() {
           </span>
           <button
             type="button"
+            onClick={() => setVaultModalOpen(true)}
+            className="yd-btn-secondary h-9 px-3.5"
+          >
+            <LockKeyhole className="h-3.5 w-3.5" />
+            末影箱
+          </button>
+          <button
+            type="button"
             onClick={() => navigate('/clipboard/new')}
-            className="yd-btn-primary"
+            className="yd-btn-primary h-9 px-3.5"
           >
             <Plus className="h-3.5 w-3.5" />
             新建文本
@@ -1017,184 +854,52 @@ export default function ClipboardPage() {
               {...reorder.getColumnProps(colIdx)}
               className="flex flex-col gap-3 min-w-0 min-h-[120px]"
             >
-              {colItems.map((item) => {
-                const isPlaceholder = reorder.activeId === item.id;
-                const isOtherGroup =
-                  reorder.isDragging &&
-                  reorder.activeGroup !== null &&
-                  item.starred !== reorder.activeGroup;
-                return (
-                  <div
-                    key={item.id}
-                    {...reorder.getItemProps(item)}
-                    onClick={() => handleOpenEditor(item.id)}
-                    className={`relative flex flex-col justify-between gap-3 p-4 ${
-                      isPlaceholder
-                        ? 'rounded-xl border-2 border-dashed border-sky-300 bg-sky-50/50 shadow-none'
-                        : `${reorder.isDragging ? 'yd-card' : 'yd-card-interactive'} cursor-pointer ${
-                            isOtherGroup ? 'opacity-55' : ''
-                          }`
-                    }`}
-                  >
-                    <div
-                      className={`flex flex-col justify-between gap-3 ${
-                        isPlaceholder ? 'pointer-events-none select-none opacity-20' : ''
-                      }`}
-                    >
-                      {/* Preview Body */}
-                      <div className="space-y-2 min-w-0">
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {canDrag && (
-                              <Tooltip content="拖拽调整顺序" disabled={reorder.isDragging}>
-                                <div
-                                  data-drag-handle="true"
-                                  className="cursor-grab text-zinc-300 hover:text-zinc-500 active:cursor-grabbing shrink-0"
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <GripVertical className="h-3.5 w-3.5" />
-                                </div>
-                              </Tooltip>
-                            )}
-                            {item.starred && (
-                              <span className="yd-badge yd-badge-amber">星标</span>
-                            )}
-                            <span className="truncate">{formatRelativeTime(item.updated_at)}</span>
-                          </div>
-                          <span className="font-mono shrink-0">
-                            {item.char_count} 字 · {formatBytes(item.byte_size)}
-                          </span>
-                        </div>
-
-                        <pre className="line-clamp-10 whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed text-zinc-800">
-                          {item.preview || '（空白文本）'}
-                        </pre>
-                      </div>
-
-                      {/* Card Footer */}
-                      <div className="flex items-center justify-between gap-2 border-t border-zinc-100 pt-2.5">
-                        {renderExpiryBadge(item.expires_at)}
-                        {renderActionBar(item)}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+              {colItems.map((item) => (
+                <ClipboardItemCard
+                  key={item.id}
+                  item={toDisplayItem(item)}
+                  itemProps={reorder.getItemProps(item)}
+                  canDrag={canDrag}
+                  isDragging={reorder.isDragging}
+                  isPlaceholder={reorder.activeId === item.id}
+                  isOtherGroup={
+                    reorder.isDragging &&
+                    reorder.activeGroup !== null &&
+                    item.starred !== reorder.activeGroup
+                  }
+                  onOpen={() => handleOpenEditor(item.id)}
+                  actionBar={renderActionBar(item)}
+                />
+              ))}
             </div>
           ))}
         </div>
       ) : (
         <div className="space-y-2">
-          {reorder.orderedItems.map((item) => {
-            const isPlaceholder = reorder.activeId === item.id;
-            const isOtherGroup =
-              reorder.isDragging &&
-              reorder.activeGroup !== null &&
-              item.starred !== reorder.activeGroup;
-            return (
-              <div
-                key={item.id}
-                {...reorder.getItemProps(item)}
-                onClick={() => handleOpenEditor(item.id)}
-                className={`p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-4 ${
-                  isPlaceholder
-                    ? 'rounded-xl border-2 border-dashed border-sky-300 bg-sky-50/50 shadow-none'
-                    : `${reorder.isDragging ? 'yd-card' : 'yd-card-interactive'} cursor-pointer ${
-                        isOtherGroup ? 'opacity-55' : ''
-                      }`
-                }`}
-              >
-                <div
-                  className={`min-w-0 flex-1 space-y-1.5 ${
-                    isPlaceholder ? 'pointer-events-none select-none opacity-20' : ''
-                  }`}
-                >
-                  <div className="flex items-start gap-2">
-                    {canDrag && (
-                      <Tooltip content="拖拽调整顺序" disabled={reorder.isDragging}>
-                        <div
-                          data-drag-handle="true"
-                          className="mt-0.5 cursor-grab text-zinc-300 hover:text-zinc-500 active:cursor-grabbing shrink-0"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <GripVertical className="h-4 w-4" />
-                        </div>
-                      </Tooltip>
-                    )}
-                    <pre className="line-clamp-3 whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed text-zinc-800 flex-1 min-w-0">
-                      {item.preview || '（空白文本）'}
-                    </pre>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
-                    {item.starred && <span className="yd-badge yd-badge-amber">星标</span>}
-                    {renderExpiryBadge(item.expires_at)}
-                    <span className="yd-badge yd-badge-neutral font-mono">
-                      {item.char_count} 字 · {formatBytes(item.byte_size)}
-                    </span>
-                    <span className="text-zinc-400 ml-0.5">
-                      更新于 {formatRelativeTime(item.updated_at)}
-                    </span>
-                  </div>
-                </div>
-
-                <div
-                  className={`flex items-center justify-end sm:justify-start shrink-0 pt-2 border-t border-zinc-100 sm:pt-0 sm:border-0 ${
-                    isPlaceholder ? 'pointer-events-none select-none opacity-20' : ''
-                  }`}
-                >
-                  {renderActionBar(item, true)}
-                </div>
-              </div>
-            );
-          })}
+          {reorder.orderedItems.map((item) => (
+            <ClipboardItemListRow
+              key={item.id}
+              item={toDisplayItem(item)}
+              itemProps={reorder.getItemProps(item)}
+              canDrag={canDrag}
+              isDragging={reorder.isDragging}
+              isPlaceholder={reorder.activeId === item.id}
+              isOtherGroup={
+                reorder.isDragging &&
+                reorder.activeGroup !== null &&
+                item.starred !== reorder.activeGroup
+              }
+              onOpen={() => handleOpenEditor(item.id)}
+              actionBar={renderActionBar(item, true)}
+            />
+          ))}
         </div>
       )}
 
       {/* Live Drag Overlay */}
-      {renderDragOverlay(reorder.overlay, reorder.overlayRef, (item) =>
-        viewMode === 'card' ? (
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-sky-300 bg-white p-4 shadow-[0_14px_34px_rgba(14,165,233,0.18)] ring-2 ring-sky-200/80 scale-[1.015]">
-            <div className="space-y-2 min-w-0">
-              <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <GripVertical className="h-3.5 w-3.5 shrink-0 text-sky-500" />
-                  {item.starred && <span className="yd-badge yd-badge-amber">星标</span>}
-                  <span className="truncate">{formatRelativeTime(item.updated_at)}</span>
-                </div>
-                <span className="font-mono shrink-0">
-                  {item.char_count} 字 · {formatBytes(item.byte_size)}
-                </span>
-              </div>
-              <pre className="line-clamp-10 whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed text-zinc-800">
-                {item.preview || '（空白文本）'}
-              </pre>
-            </div>
-            <div className="flex items-center justify-between gap-2 border-t border-zinc-100 pt-2.5">
-              {renderExpiryBadge(item.expires_at)}
-              <span className="text-[11px] font-medium text-sky-500">松手放置</span>
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-start justify-between gap-4 rounded-xl border border-sky-300 bg-white/95 p-3.5 sm:p-4 shadow-[0_14px_34px_rgba(14,165,233,0.18)] ring-2 ring-sky-200/80 backdrop-blur scale-[1.01]">
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <div className="flex items-start gap-2">
-                <GripVertical className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
-                <pre className="line-clamp-3 whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed text-zinc-800 flex-1 min-w-0">
-                  {item.preview || '（空白文本）'}
-                </pre>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
-                {item.starred && <span className="yd-badge yd-badge-amber">星标</span>}
-                {renderExpiryBadge(item.expires_at)}
-                <span className="yd-badge yd-badge-neutral font-mono">
-                  {item.char_count} 字 · {formatBytes(item.byte_size)}
-                </span>
-              </div>
-            </div>
-            <span className="shrink-0 text-[11px] font-medium text-sky-500">松手放置</span>
-          </div>
-        ),
-      )}
+      {renderDragOverlay(reorder.overlay, reorder.overlayRef, (item) => (
+        <ClipboardDragPreview item={toDisplayItem(item)} viewMode={viewMode} />
+      ))}
 
       {/* Expiry Modal */}
       <ExpiryModal
@@ -1205,6 +910,19 @@ export default function ClipboardPage() {
         onConfirm={(iso) => {
           if (!expiryTarget) return;
           patchMut.mutate({ id: expiryTarget.id, patch: { expires_at: iso } });
+        }}
+      />
+
+      {/* Ender Chest (Vault) Unlock Modal */}
+      <VaultUnlockModal
+        open={vaultModalOpen}
+        onClose={() => setVaultModalOpen(false)}
+        onUnlocked={(vaultState, key) => {
+          if (user) {
+            setVaultHandoff(user.id, vaultState, key);
+          }
+          setVaultModalOpen(false);
+          navigate('/clipboard/vault');
         }}
       />
     </div>

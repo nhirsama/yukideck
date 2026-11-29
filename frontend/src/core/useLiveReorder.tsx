@@ -3,8 +3,9 @@ import type React from 'react';
 import { createPortal } from 'react-dom';
 
 export type LiveReorderLayout = 'list' | 'grid' | 'waterfall';
+export type ReorderId = number | string;
 
-export interface UseLiveReorderOptions<T extends { id: number }> {
+export interface UseLiveReorderOptions<T extends { id: Id }, Id extends ReorderId = T['id']> {
   items: T[];
   enabled: boolean;
   layout: LiveReorderLayout;
@@ -18,18 +19,18 @@ export interface UseLiveReorderOptions<T extends { id: number }> {
    * Optional custom serializer converting 2D waterfall columns into a 1D id order on commit
    * (e.g. horizontal row/y-order inverse of shortest-column-first). Defaults to column-major flat().
    */
-  serializeColumns?: (cols: number[][]) => number[];
+  serializeColumns?: (cols: Id[][]) => Id[];
   /**
    * Optional waterfall drop callback receiving both the final 2D columns and serialized 1D ids.
    * When provided, columns stay pinned in place on drop without a forced rebalance jump.
    */
-  onCommitColumns?: (cols: number[][], orderedIds: number[], orderChanged: boolean) => void;
+  onCommitColumns?: (cols: Id[][], orderedIds: Id[], orderChanged: boolean) => void;
   /** Optional group key; items only reorder within the same group (e.g. starred vs normal). */
   getGroup?: (item: T) => string | number | boolean;
   /** Optional predicate to prevent dragging specific items (e.g. optimistic temp ids <= 0). */
   canDragItem?: (item: T) => boolean;
   /** Called once on drop when the 1D order actually changed (ignored if `onCommitColumns` is set). */
-  onCommit: (orderedIds: number[]) => void;
+  onCommit: (orderedIds: Id[]) => void;
 }
 
 export interface DragOverlayState<T> {
@@ -50,10 +51,10 @@ export interface LiveReorderColumnProps {
   ref: (el: HTMLElement | null) => void;
 }
 
-export interface UseLiveReorderResult<T extends { id: number }> {
+export interface UseLiveReorderResult<T extends { id: Id }, Id extends ReorderId = T['id']> {
   orderedItems: T[];
   orderedColumns: T[][];
-  activeId: number | null;
+  activeId: Id | null;
   activeGroup: string | number | boolean | null;
   isDragging: boolean;
   overlay: DragOverlayState<T> | null;
@@ -121,14 +122,14 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
-function moveArrayIndex(ids: number[], fromIdx: number, toIdx: number): number[] {
+function moveArrayIndex<Id extends ReorderId>(ids: Id[], fromIdx: number, toIdx: number): Id[] {
   const next = ids.slice();
   const [moved] = next.splice(fromIdx, 1);
   next.splice(toIdx, 0, moved);
   return next;
 }
 
-function arraysEqual(a: number[], b: number[]): boolean {
+function arraysEqual<Id extends ReorderId>(a: Id[], b: Id[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false;
@@ -136,7 +137,7 @@ function arraysEqual(a: number[], b: number[]): boolean {
   return true;
 }
 
-function columnsEqual(a: number[][], b: number[][]): boolean {
+function columnsEqual<Id extends ReorderId>(a: Id[][], b: Id[][]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (!arraysEqual(a[i], b[i])) return false;
@@ -151,7 +152,7 @@ function columnsEqual(a: number[][], b: number[][]): boolean {
  * - Horizontal / vertical waterfalls (`waterfall`) — frozen-column Kanban drag during interaction
  *   (zero cross-column jitter) with optional pinned drop layout (no forced rebalance)
  */
-export function useLiveReorder<T extends { id: number }>({
+export function useLiveReorder<T extends { id: Id }, Id extends ReorderId = T['id']>({
   items,
   enabled,
   layout,
@@ -161,17 +162,17 @@ export function useLiveReorder<T extends { id: number }>({
   getGroup,
   canDragItem,
   onCommit,
-}: UseLiveReorderOptions<T>): UseLiveReorderResult<T> {
-  const [activeId, setActiveId] = useState<number | null>(null);
-  const [previewIds, setPreviewIds] = useState<number[] | null>(null);
-  const [dragCols, setDragCols] = useState<number[][] | null>(null);
+}: UseLiveReorderOptions<T, Id>): UseLiveReorderResult<T, Id> {
+  const [activeId, setActiveId] = useState<Id | null>(null);
+  const [previewIds, setPreviewIds] = useState<Id[] | null>(null);
+  const [dragCols, setDragCols] = useState<Id[][] | null>(null);
   const [overlay, setOverlay] = useState<DragOverlayState<T> | null>(null);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const overlayPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const nodeMapRef = useRef<Map<number, HTMLElement>>(new Map());
+  const nodeMapRef = useRef<Map<Id, HTMLElement>>(new Map());
   const colNodeMapRef = useRef<Map<number, HTMLElement>>(new Map());
-  const refCallbacksRef = useRef<Map<number, (el: HTMLElement | null) => void | (() => void)>>(
+  const refCallbacksRef = useRef<Map<Id, (el: HTMLElement | null) => void | (() => void)>>(
     new Map(),
   );
   const colRefCallbacksRef = useRef<Map<number, (el: HTMLElement | null) => void | (() => void)>>(
@@ -181,9 +182,9 @@ export function useLiveReorder<T extends { id: number }>({
 
   // Settled layout rects in document coordinates (updated right after React layout commit,
   // before applying FLIP inverse transforms, so mid-flight cards never corrupt hit-testing).
-  const layoutRectsRef = useRef<Map<number, DocRect>>(new Map());
+  const layoutRectsRef = useRef<Map<Id, DocRect>>(new Map());
   const colBoundsRef = useRef<Map<number, DocRect>>(new Map());
-  const flipPrevRectsRef = useRef<Map<number, DocRect> | null>(null);
+  const flipPrevRectsRef = useRef<Map<Id, DocRect> | null>(null);
 
   // Latest props & live drag state refs so window listeners never go stale.
   const itemsRef = useRef<T[]>(items);
@@ -206,11 +207,11 @@ export function useLiveReorder<T extends { id: number }>({
   onCommitRef.current = onCommit;
 
   const pendingRef = useRef<PendingDrag<T> | null>(null);
-  const activeIdRef = useRef<number | null>(null);
-  const previewIdsRef = useRef<number[] | null>(null);
-  const dragColsRef = useRef<number[][] | null>(null);
-  const initialColsRef = useRef<number[][] | null>(null);
-  const initialIdsRef = useRef<number[] | null>(null);
+  const activeIdRef = useRef<Id | null>(null);
+  const previewIdsRef = useRef<Id[] | null>(null);
+  const dragColsRef = useRef<Id[][] | null>(null);
+  const initialColsRef = useRef<Id[][] | null>(null);
+  const initialIdsRef = useRef<Id[] | null>(null);
   const groupRankMapRef = useRef<Map<string | number | boolean, number>>(new Map());
   const grabOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const pointerClientRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -219,8 +220,8 @@ export function useLiveReorder<T extends { id: number }>({
   const suppressClickRef = useRef<boolean>(false);
   const autoScrollRafRef = useRef<number | null>(null);
 
-  const snapshotVisualRects = useCallback((): Map<number, DocRect> => {
-    const map = new Map<number, DocRect>();
+  const snapshotVisualRects = useCallback((): Map<Id, DocRect> => {
+    const map = new Map<Id, DocRect>();
     for (const [id, el] of nodeMapRef.current.entries()) {
       map.set(id, toDocRect(el.getBoundingClientRect()));
     }
@@ -242,7 +243,7 @@ export function useLiveReorder<T extends { id: number }>({
     for (const el of nodeMapRef.current.values()) {
       clearElementAnimation(el);
     }
-    const map = new Map<number, DocRect>();
+    const map = new Map<Id, DocRect>();
     for (const [id, el] of nodeMapRef.current.entries()) {
       map.set(id, toDocRect(el.getBoundingClientRect()));
     }
@@ -285,7 +286,7 @@ export function useLiveReorder<T extends { id: number }>({
     }
 
     // 2. Batch-read all settled rects in document coordinates.
-    const nextRects = new Map<number, DocRect>();
+    const nextRects = new Map<Id, DocRect>();
     for (const [id, el] of nodeMapRef.current.entries()) {
       nextRects.set(id, toDocRect(el.getBoundingClientRect()));
     }
@@ -446,14 +447,14 @@ export function useLiveReorder<T extends { id: number }>({
         }
       }
 
-      const itemById = new Map<number, T>();
+      const itemById = new Map<Id, T>();
       for (const it of itemsRef.current) itemById.set(it.id, it);
       const activeItem = itemById.get(curActiveId);
       if (!activeItem) return;
 
       const groupFn = getGroupRef.current;
       const rankMap = groupRankMapRef.current;
-      const getRank = (id: number): number => {
+      const getRank = (id: Id): number => {
         if (!groupFn) return 0;
         const it = itemById.get(id);
         if (!it) return 0;
@@ -484,7 +485,7 @@ export function useLiveReorder<T extends { id: number }>({
       if (targetColIdx === sourceColIdx) {
         // Same column: pure 1D vertical Schmitt-trigger hysteresis!
         const colIds = curCols[sourceColIdx];
-        let hitId: number | null = null;
+        let hitId: Id | null = null;
         let hitRect: DocRect | null = null;
         for (const id of colIds) {
           if (id === curActiveId) continue;
@@ -602,14 +603,14 @@ export function useLiveReorder<T extends { id: number }>({
         return;
       }
 
-      const itemById = new Map<number, T>();
+      const itemById = new Map<Id, T>();
       for (const it of itemsRef.current) itemById.set(it.id, it);
       const activeItem = itemById.get(curActiveId);
       if (!activeItem) return;
       const groupFn = getGroupRef.current;
       const activeGrp = groupFn ? groupFn(activeItem) : null;
 
-      let hitId: number | null = null;
+      let hitId: Id | null = null;
       let hitRect: DocRect | null = null;
       const pad = curLayout === 'list' ? 4 : 2;
 
@@ -943,10 +944,10 @@ export function useLiveReorder<T extends { id: number }>({
   const orderedItems = useMemo(() => {
     const activeIds = dragCols ? dragCols.flat() : previewIds;
     if (!activeIds) return items;
-    const byId = new Map<number, T>();
+    const byId = new Map<Id, T>();
     for (const it of items) byId.set(it.id, it);
     const out: T[] = [];
-    const seen = new Set<number>();
+    const seen = new Set<Id>();
     for (const id of activeIds) {
       const it = byId.get(id);
       if (it) {
@@ -962,9 +963,9 @@ export function useLiveReorder<T extends { id: number }>({
 
   const orderedColumns = useMemo(() => {
     if (!dragCols) return columns ?? [];
-    const byId = new Map<number, T>();
+    const byId = new Map<Id, T>();
     for (const it of items) byId.set(it.id, it);
-    const seen = new Set<number>();
+    const seen = new Set<Id>();
     const out: T[][] = dragCols.map((colIds) => {
       const col: T[] = [];
       for (const id of colIds) {
@@ -991,7 +992,7 @@ export function useLiveReorder<T extends { id: number }>({
     return found ? getGroup(found) : null;
   }, [activeId, getGroup, items]);
 
-  const getItemRefCallback = useCallback((id: number) => {
+  const getItemRefCallback = useCallback((id: Id) => {
     let cb = refCallbacksRef.current.get(id);
     if (!cb) {
       cb = (el: HTMLElement | null) => {
@@ -1118,23 +1119,23 @@ export function renderDragOverlay<T>(
  * Serializes & coalesces rapid reorder API requests so only one reorder request runs at a time,
  * always delivering the latest user order and only settling once the queue drains.
  */
-export function useSerialReorder(
-  persist: (ids: number[]) => Promise<unknown>,
+export function useSerialReorder<Id extends ReorderId = number>(
+  persist: (ids: Id[]) => Promise<unknown>,
   options: {
-    onOptimistic: (ids: number[]) => void;
+    onOptimistic: (ids: Id[]) => void;
     onError: (err: Error) => void;
     onDrained: () => void;
   },
-): (ids: number[]) => void {
+): (ids: Id[]) => void {
   const persistRef = useRef(persist);
   persistRef.current = persist;
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
   const flushingRef = useRef(false);
-  const queuedIdsRef = useRef<number[] | null>(null);
+  const queuedIdsRef = useRef<Id[] | null>(null);
 
-  return useCallback((ids: number[]) => {
+  return useCallback((ids: Id[]) => {
     optionsRef.current.onOptimistic(ids);
     queuedIdsRef.current = ids;
 

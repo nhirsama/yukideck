@@ -1,9 +1,10 @@
-import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider, useLocation, Link, Navigate, Route, Routes } from 'react-router-dom';
+import { useLayoutEffect } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { PowerOff, Settings } from 'lucide-react';
 import { ApiError } from '@/core/api';
 import { AuthProvider, useAuth } from '@/core/auth';
-import { useAvailableModules, useEnabledModules, type FrontendModule } from '@/core/module';
+import { useAppMeta, useAvailableModules, useEnabledModules, type FrontendModule } from '@/core/module';
 import { AppShell } from '@/core/layout/AppShell';
 import { LoadingState } from '@/components/LoadingState';
 import { LoginModal } from '@/components/LoginModal';
@@ -49,11 +50,27 @@ function ModuleDisabledNotice({ mod }: { mod: FrontendModule }) {
 
 function AppRoutes() {
   const { loading } = useAuth();
+  const { pathname } = useLocation();
+  const privateFonts = /^\/clipboard\/vault(?:\/|$)/.test(pathname);
+  useLayoutEffect(() => {
+    // Remote unicode-range fonts must not request glyph subsets for private text.
+    if (privateFonts) return;
+    const sheets = [
+      'https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/style.css',
+      'https://cdn.jsdelivr.net/npm/@fontsource-variable/jetbrains-mono/index.min.css',
+    ].map(href => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet'; link.href = href; document.head.append(link);
+      return link;
+    });
+    return () => { sheets.forEach(link => link.remove()); };
+  }, [privateFonts]);
+  const { isLoading: loadingModules } = useAppMeta();
   const availableModules = useAvailableModules();
   const enabledModules = useEnabledModules();
   const enabledIDs = new Set(enabledModules.map((m) => m.id));
 
-  if (loading) {
+  if (loading || loadingModules) {
     return <LoadingState label="正在加载 YukiDeck..." variant="fullscreen" />;
   }
 
@@ -82,14 +99,15 @@ function AppRoutes() {
   );
 }
 
+// Data-router navigation guards let encrypted editors flush before a link or Back leaves the page.
+const router = createBrowserRouter([{ path: '*', element: <AppRoutes /> }]);
+
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
         <ToastProvider>
-          <BrowserRouter>
-            <AppRoutes />
-          </BrowserRouter>
+          <RouterProvider router={router} />
         </ToastProvider>
       </AuthProvider>
     </QueryClientProvider>

@@ -213,7 +213,12 @@ func (s *PGStore) ReorderItems(ctx context.Context, userID int64, ids []int64, n
 }
 
 func (s *PGStore) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
-	return s.q.PurgeExpiredItems(ctx, now)
+	n, err := s.q.PurgeExpiredItems(ctx, now)
+	if err != nil {
+		return n, err
+	}
+	v, err := s.q.PurgeVaultItems(ctx, now)
+	return n + v, err
 }
 
 func fromSQLCRow(r sqlcgen.ClipboardItem) Record {

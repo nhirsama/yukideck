@@ -75,3 +75,43 @@ export interface ClipboardEvent {
   fetch_required?: boolean;
   item?: ClipboardItem;
 }
+/**
+ * Vault envelope v1: binary fields use standard base64. WrappedKey and Sealed
+ * are 12-byte IV || AES-GCM ciphertext (including its 16-byte authentication tag).
+ */
+export interface VaultEnvelope {
+  vault_id: string;
+  format: number /* int32 */;
+  salt: string;
+  wrapped_key: string;
+  key_digest: string;
+  revision: number /* int64 */;
+}
+export interface VaultState {
+  vault?: VaultEnvelope | null;
+  max_bytes: number /* int64 */;
+}
+export interface VaultItem {
+  id: string;
+  sealed: string;
+  version: number /* int64 */;
+  starred: boolean;
+  sort_order: number /* int32 */;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+export interface VaultPage {
+  items: VaultItem[];
+}
+export interface VaultWrite {
+  sealed: string;
+  expected_version: number /* int64 */;
+}
+export interface VaultPatch {
+  starred?: boolean;
+  expires_at?: string;
+}
+export interface VaultOrder {
+  ids: string[];
+}

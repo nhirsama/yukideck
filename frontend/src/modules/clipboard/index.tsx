@@ -2,6 +2,7 @@ import { lazy } from 'react';
 import { ClipboardList } from 'lucide-react';
 import type { FrontendModule } from '@/core/module';
 
+const VaultPage = lazy(() => import('./vault/VaultPage'));
 const ClipboardPage = lazy(() => import('./ClipboardPage'));
 const ClipboardEditorPage = lazy(() => import('./ClipboardEditorPage'));
 
@@ -13,6 +14,7 @@ export const clipboardModule: FrontendModule = {
   basePath: '/clipboard',
   routes: [
     { path: '/clipboard', element: <ClipboardPage /> },
+    { path: '/clipboard/vault/:id?', element: <VaultPage /> },
     { path: '/clipboard/:id', element: <ClipboardEditorPage /> },
   ],
 };
