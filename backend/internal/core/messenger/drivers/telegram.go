@@ -76,14 +76,8 @@ func (d *TelegramDriver) ValidateAndMergeConfig(existingPlain, incoming map[stri
 
 func (d *TelegramDriver) MaskConfig(plain map[string]any) map[string]any {
 	token := getString(plain, "bot_token")
-	masked := ""
-	if len(token) > 8 {
-		masked = token[:4] + "****" + token[len(token)-4:]
-	} else if token != "" {
-		masked = "****"
-	}
 	return map[string]any{
-		"bot_token_masked": masked,
+		"bot_token_masked": crypto.MaskSecret(token),
 		"has_bot_token":    token != "",
 		"chat_id":          getString(plain, "chat_id"),
 	}

@@ -3,7 +3,6 @@ package messenger
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -704,21 +703,16 @@ func (s *Service) toPushEndpointView(rec PushEndpointRecord) PushEndpointView {
 }
 
 func (s *Service) encryptMap(m map[string]any) (string, error) {
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return "", err
-	}
-	return s.box.Encrypt(raw)
+	return crypto.EncryptJSON(s.box, "", m)
 }
 
 func (s *Service) decryptMap(enc string) (map[string]any, error) {
-	raw, err := s.box.Decrypt(enc)
+	out, err := crypto.DecryptJSON[map[string]any](s.box, "", enc)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]any)
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+	if out == nil {
+		return make(map[string]any), nil
 	}
 	return out, nil
 }

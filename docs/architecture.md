@@ -158,7 +158,11 @@ export interface FrontendModule {
   - `users` 表内置 `timezone`（IANA 时区，默认 `Asia/Shanghai`）与 `disabled_modules`（`TEXT[]`，默认 `{}`），随 `GET /api/v1/auth/me` 下发，并通过 `PATCH /api/v1/auth/preferences`（仅 OIDC 会话）在「系统设置 → 通用」Tab 统一管理。
   - **全局默认时区**：各业务模块（如 `screen-time` 后台拉取、`ai-usage` 看板默认时区、`planner` 新建日程默认时区）统一复用平台默认时区，不再在各自设置页重复维护全局时区项（需要单条目特例的模块如 `planner` 仍可保留单条覆盖）。
   - **用户级模块开关**：叠加在部署级 `DISABLED_MODULES` 之上；关闭某模块仅隐藏其侧边栏/首页/设置 Tab 入口，并由该模块后台任务跳过对应用户，**绝不删除历史数据**，重新打开即刻恢复；模块内不再重复设计冗余的「模块启用开关」。
-- **敏感凭证静态加密**：用户填入的外部密钥统一经 `core/crypto`（AES-256-GCM，主密钥由 `APP_SECRET_KEY` 注入）加密落库，接口层永不回传明文。
+- **敏感凭证静态加密（`core/crypto` 统一能力）**：
+  - 用户填入的外部密钥统一经 `core/crypto.Box`（AES-256-GCM，主密钥由 `APP_SECRET_KEY` 注入）加密落库，接口层永不回传明文，并统一使用 `crypto.MaskSecret` 脱敏展示；
+  - 新密文统一采用版本信封 `v1:<base64url(nonce || ciphertext)>`（向后兼容无前缀存量密文），支持通过可选环境变量 `APP_SECRET_KEY_PREV`（逗号分隔旧 32 字节密钥）平滑完成主密钥与会话签名的无中断轮换，并提供 `NeedsReencrypt` 检测旧密文；
+  - 提供上下文绑定（GCM AAD）能力 `EncryptScoped` / `DecryptScoped` 与泛型辅助 `EncryptJSON` / `DecryptJSON`，配合 `crypto.UserScope(userID, namespace)` 从密码学层面防止密文跨用户或跨模块挪用解密；
+  - 各模块仍保持自治表结构持有各自的 `*_enc` 字段，不额外抽象跨模块共享的全局凭证大表，避免破坏垂直切片隔离。
 
 ### 2. 对称能力的统一消息中枢与自定义推送终结点（`core/messenger`）
 

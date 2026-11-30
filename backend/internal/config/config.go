@@ -23,8 +23,9 @@ type Config struct {
 	CookieSecure   bool   `env:"COOKIE_SECURE" envDefault:"false"`
 	CookieSameSite string `env:"COOKIE_SAMESITE" envDefault:"lax"`
 
-	DatabaseURL  string `env:"DATABASE_URL,required"`
-	AppSecretKey string `env:"APP_SECRET_KEY,required"`
+	DatabaseURL      string   `env:"DATABASE_URL,required"`
+	AppSecretKey     string   `env:"APP_SECRET_KEY,required"`
+	AppSecretKeyPrev []string `env:"APP_SECRET_KEY_PREV" envSeparator:","`
 
 	OIDCIssuer       string   `env:"OIDC_ISSUER,required"`
 	OIDCClientID     string   `env:"OIDC_CLIENT_ID,required"`
@@ -56,12 +57,40 @@ func Load() (*Config, error) {
 	if _, err := cfg.MasterKeyBytes(); err != nil {
 		return nil, err
 	}
+	if _, err := cfg.PreviousMasterKeyBytes(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
 // MasterKeyBytes decodes APP_SECRET_KEY (64-char hex or base64 encoding 32 bytes).
 func (c *Config) MasterKeyBytes() ([]byte, error) {
-	raw := strings.TrimSpace(c.AppSecretKey)
+	b, err := decodeSecretKey(c.AppSecretKey)
+	if err != nil {
+		return nil, fmt.Errorf("APP_SECRET_KEY: %w", err)
+	}
+	return b, nil
+}
+
+// PreviousMasterKeyBytes decodes optional APP_SECRET_KEY_PREV keys for smooth key rotation.
+func (c *Config) PreviousMasterKeyBytes() ([][]byte, error) {
+	out := make([][]byte, 0, len(c.AppSecretKeyPrev))
+	for i, raw := range c.AppSecretKeyPrev {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		b, err := decodeSecretKey(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("APP_SECRET_KEY_PREV[%d]: %w", i, err)
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+func decodeSecretKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
 	if len(raw) == 64 {
 		if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
 			return b, nil
@@ -73,7 +102,7 @@ func (c *Config) MasterKeyBytes() ([]byte, error) {
 	if b, err := base64.RawURLEncoding.DecodeString(raw); err == nil && len(b) == 32 {
 		return b, nil
 	}
-	return nil, fmt.Errorf("APP_SECRET_KEY must decode to exactly 32 bytes (64-char hex or base64)")
+	return nil, fmt.Errorf("must decode to exactly 32 bytes (64-char hex or base64)")
 }
 
 func (c *Config) SameSiteMode() http.SameSite {

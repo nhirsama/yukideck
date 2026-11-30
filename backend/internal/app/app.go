@@ -42,7 +42,11 @@ func New(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, logger *sl
 	if err != nil {
 		return nil, err
 	}
-	box, err := crypto.NewBox(keyBytes)
+	prevKeyBytes, err := cfg.PreviousMasterKeyBytes()
+	if err != nil {
+		return nil, err
+	}
+	box, err := crypto.NewBoxWithPrevious(keyBytes, prevKeyBytes)
 	if err != nil {
 		return nil, err
 	}

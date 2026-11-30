@@ -874,12 +874,6 @@ func (s *Service) toConfigView(rec ConfigRecord) (*ConfigView, error) {
 		return nil, httpx.Internal("解密 SecretKey 失败", err)
 	}
 	secret := string(secretBytes)
-	mask := ""
-	if len(secret) > 8 {
-		mask = secret[:4] + "****" + secret[len(secret)-4:]
-	} else if secret != "" {
-		mask = "****"
-	}
 	return &ConfigView{
 		Configured:     true,
 		Endpoint:       rec.Endpoint,
@@ -887,7 +881,7 @@ func (s *Service) toConfigView(rec ConfigRecord) (*ConfigView, error) {
 		Bucket:         rec.Bucket,
 		AccessKey:      rec.AccessKey,
 		HasSecretKey:   secret != "",
-		SecretKeyMask:  mask,
+		SecretKeyMask:  crypto.MaskSecret(secret),
 		PublicBaseURL:  rec.PublicBaseURL,
 		HashLength:     rec.HashLength,
 		ForcePathStyle: rec.ForcePathStyle,
