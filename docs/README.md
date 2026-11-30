@@ -7,4 +7,5 @@
 - [个人物品与资产管理模块（`assets`）详细设计方案](./assets-module.md)：多币种实时汇率换算、两级分类与预置分类、统一实体子物品归属、财务口径与三视图工作区。
 - [剪切板模块（`clipboard`）详细设计方案](./clipboard-module.md)：纯文本云剪切板、可配置体积护栏、CodeMirror 6 编辑与 Markdown 预览、SSE 近似实时同步，以及独立的端到端加密末影箱。
 - [使用时间模块（`screen-time`）详细设计方案](./screen-time-module.md)：零侵入定时拉取 WakaTime `/summaries` 与 `/durations` 永久归档、多维统计、年度热力图与每日编码时间轴。
+- [米家数据看板模块（`mijia`）详细设计方案](./mijia-module.md)：单账号纯只读 Passport 扫码登录与无感续签、不限年限全量历史回填、近 30 天原始点 + 永久小时级 P95/均值/极值归档及 Recharts 可视化。
 - [阶段实施与验证记录](./walkthrough.md)：已完成各阶段的交付清单与测试验证结果。
