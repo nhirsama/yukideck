@@ -190,3 +190,25 @@ sql:
               import: "time"
               type: "Time"
               pointer: true
+
+  - engine: "postgresql"
+    schema:
+      - "internal/core/auth/migrations"
+      - "internal/modules/mijia/migrations"
+    queries: "internal/modules/mijia/queries.sql"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "internal/modules/mijia/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_pointers_for_null_types: true
+        emit_empty_slices: true
+        overrides:
+          - db_type: "timestamptz"
+            go_type: "time.Time"
+          - db_type: "timestamptz"
+            nullable: true
+            go_type:
+              import: "time"
+              type: "Time"
+              pointer: true

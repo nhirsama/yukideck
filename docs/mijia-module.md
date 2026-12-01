@@ -86,10 +86,9 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    subgraph Poll["链路 A：后台轻量定时采集 (core/scheduler)"]
-        P1["每 2 分钟：批量 /miotspec/prop/get\n采集启用设备的实时指标 (合并为极少请求)"] --> Raw["写入 mijia_metric_samples"]
-        P2["每 15 分钟：增量 /user/get_user_device_data\n拉取插座功率流 11.2 / 脉冲 11.1 / 温度 12.2"] --> Raw
-        P3["每日 1 次：同步设备目录 / 耗材 / 最近 7 天云端 statistics"] --> Meta["更新设备表 & mijia_metric_rollups"]
+    subgraph Poll["链路 A：后台轻量定时采集 (core/scheduler：mijia:collect + mijia:daily-sync)"]
+        P1["mijia:collect (单任务统一调度，按用户单锁)：\n· 满 poll_interval (默认 2m) 批量 /miotspec/prop/get\n· 满 15m 增量 /user/get_user_device_data (11.1/11.2/12.2)"] --> Raw["写入 mijia_metric_samples"]
+        P3["mijia:daily-sync (每日 1 次)：\n同步设备目录 / 耗材 / 最近 14 天云端 statistics"] --> Meta["更新设备表 & mijia_metric_rollups"]
     end
 
     subgraph Visit["链路 B：进页面按需静默刷新"]
@@ -329,7 +328,7 @@ CREATE INDEX IF NOT EXISTS idx_mijia_rollups_lookup
 1. **Step 1：后端模块骨架与核心协议层（`backend/internal/modules/mijia/`）**
    - 迁移 `migrations/001_mijia.sql` + `queries.sql` + `backend/sqlc.yaml` 生成 `sqlcgen/`；
    - 独立封装 `protocol.go` / `client.go`（Passport 扫码、无感续签、RC4 v2 加密客户端、`miot-spec` 解析、官方产品图解析，严格只读无写接口）；
-   - 实现 `service.go`（异步扫码会话管理、全量历史不限年限分页导入、2 分钟/15 分钟/每日调度任务、小时级 `avg/min/max/p95` 归档与 30 天原始点清理、解绑保留/清空双分支）、`handler.go`、`dto.go`、`module.go`；
+   - 实现 `service.go`（异步扫码会话管理、全量历史不限年限分页导入、`mijia:collect` 统一采集任务与 `mijia:daily-sync` 每日归档清理任务、小时级 `avg/min/max/p95` 归档与 30 天原始点清理、解绑保留/清空双分支）、`handler.go`、`dto.go`、`module.go`；
    - 在 `backend/internal/app/registry.go` 注册 `mijia.New(deps)`，更新 `backend/tygo.yaml` 并执行 `make gen`。
 2. **Step 2：前端模块与图表实现（`frontend/src/modules/mijia/`）**
    - 安装 `recharts`、`@mdi/js`、`@mdi/react`；

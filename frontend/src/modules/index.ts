@@ -5,6 +5,7 @@ import { aiUsageModule } from './ai_usage';
 import { assetsModule } from './assets';
 import { clipboardModule } from './clipboard';
 import { screenTimeModule } from './screen_time';
+import { mijiaModule } from './mijia';
 
 /**
  * Single frontend module registry.
@@ -17,4 +18,5 @@ export const registeredModules: FrontendModule[] = [
   assetsModule,
   clipboardModule,
   screenTimeModule,
+  mijiaModule,
 ];

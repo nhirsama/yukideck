@@ -5,6 +5,7 @@ import (
 	"yukideck/internal/modules/ai_usage"
 	"yukideck/internal/modules/assets"
 	"yukideck/internal/modules/clipboard"
+	"yukideck/internal/modules/mijia"
 	"yukideck/internal/modules/planner"
 	"yukideck/internal/modules/screen_time"
 	"yukideck/internal/modules/storage"
@@ -21,5 +22,6 @@ func BuildModules(deps module.Deps) []module.Module {
 		assets.New(deps),
 		clipboard.New(deps),
 		screen_time.New(deps),
+		mijia.New(deps),
 	}
 }
