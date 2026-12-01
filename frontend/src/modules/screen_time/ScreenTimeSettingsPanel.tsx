@@ -196,9 +196,11 @@ export default function ScreenTimeSettingsPanel() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <label className="block space-y-1.5">
-          <span className="yd-label">API Base URL</span>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+        <label className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2 min-h-5">
+            <span className="yd-label">API Base URL</span>
+          </div>
           <input
             type="url"
             value={apiBaseURL}
@@ -208,8 +210,8 @@ export default function ScreenTimeSettingsPanel() {
           />
         </label>
 
-        <label className="block space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
+        <label className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2 min-h-5">
             <span className="yd-label">
               WakaTime API Key{cfg?.configured ? `（已保存 ${cfg.api_key_hint}）` : ''}
             </span>
