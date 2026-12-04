@@ -41,6 +41,13 @@ type PushEndpointRecord struct {
 	UpdatedAt        time.Time
 }
 
+type InboundSettingsRecord struct {
+	UserID             int64
+	DefaultTextModule  string
+	DefaultMediaModule string
+	UpdatedAt          time.Time
+}
+
 type Store interface {
 	ListChannels(ctx context.Context, userID int64) ([]ChannelRecord, error)
 	GetChannel(ctx context.Context, userID, id int64) (*ChannelRecord, error)
@@ -56,6 +63,9 @@ type Store interface {
 	UpdatePushEndpoint(ctx context.Context, rec PushEndpointRecord) (*PushEndpointRecord, error)
 	TouchPushEndpointCalled(ctx context.Context, id int64) error
 	DeletePushEndpoint(ctx context.Context, userID, id int64) error
+
+	GetInboundSettings(ctx context.Context, userID int64) (*InboundSettingsRecord, error)
+	UpsertInboundSettings(ctx context.Context, rec InboundSettingsRecord) (*InboundSettingsRecord, error)
 }
 
 type PGStore struct {
@@ -299,4 +309,38 @@ func (s *PGStore) DeletePushEndpoint(ctx context.Context, userID, id int64) erro
 		UserID: userID,
 		ID:     id,
 	})
+}
+
+func toInboundSettingsRecord(r sqlcgen.MessengerInboundSetting) InboundSettingsRecord {
+	return InboundSettingsRecord{
+		UserID:             r.UserID,
+		DefaultTextModule:  r.DefaultTextModule,
+		DefaultMediaModule: r.DefaultMediaModule,
+		UpdatedAt:          r.UpdatedAt,
+	}
+}
+
+func (s *PGStore) GetInboundSettings(ctx context.Context, userID int64) (*InboundSettingsRecord, error) {
+	row, err := s.q.GetInboundSettings(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec := toInboundSettingsRecord(row)
+	return &rec, nil
+}
+
+func (s *PGStore) UpsertInboundSettings(ctx context.Context, rec InboundSettingsRecord) (*InboundSettingsRecord, error) {
+	row, err := s.q.UpsertInboundSettings(ctx, sqlcgen.UpsertInboundSettingsParams{
+		UserID:             rec.UserID,
+		DefaultTextModule:  rec.DefaultTextModule,
+		DefaultMediaModule: rec.DefaultMediaModule,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := toInboundSettingsRecord(row)
+	return &out, nil
 }

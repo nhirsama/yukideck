@@ -194,7 +194,11 @@ flowchart LR
   - 统一调用路径为 `GET/POST /api/v1/messenger/push/{user_id}/{endpoint}`，同时校验路径 `user_id` 与凭证归属一致、以及 API Key 是否具备 `messenger:push` 且资源范围覆盖 `{endpoint}`（或 `*`）。
   - 为兼容无法设置自定义 Header 的外部监控/NAS/快捷指令，**仅推送自定义终结点**显式标记 `AllowQueryKey: true`，同时支持 `Authorization: Bearer ydk_...` 与查询参数 `?key=ydk_...`（推荐为外部 URL 签发仅限单终结点的最小权限 Key）；每个终结点支持显式配置 `payload_format` 兼容协议（默认 `standard` 扁平 Query/JSON/Form/纯文本，按需可选 `feishu`、`dingtalk`、`wecom`、`discord`、`slack`，严格遵循对应原生请求与响应格式，不做跨协议字段猜测）。
 - **基础传输级短重试（基础设施职责边界）**：`core/messenger` 出站发送内置秒级瞬时重试（默认最多重发 2 次，退避 `500ms → 1.5s`），自动消化网络闪断、`5xx` 与 `429` 限流，对配置错误或 `4xx` 永久失败（`PermanentError`）立即快速失败不重试，使 `PushURL`、机器人回复及全部业务模块零成本受益；需要与业务状态强绑定的分钟级持久化退避重试与生命周期取消（如 `planner` 的完成/暂停取消）则由各业务模块按需自行实现。
-- **双向指令总线（`CommandBus`）**：具备 `inbound` 能力的渠道鉴权并归一化后投入 `CommandBus`，路由给各业务模块注册的处理器，为后续复杂的 Telegram 机器人交互提供统一底座。
+- **无状态 IM 指令交互与缺省路由（`CommandBus`）**：
+  - 具备 `inbound` 能力的渠道（如 Telegram Bot）鉴权并归一化后投入 `CommandBus`，采用**无状态单条执行**模型，作为「消息与推送」的内置能力（「消息渠道 / 推送终结点 / 指令交互」三 Tab 之一），不独立拆分为业务模块。
+  - **显式 `/` 指令与动态 `/help`**：各业务模块通过 `RegisterCommands(bus)` 自主注册显式斜杠指令（`RegisterCommand`）、纯文本缺省处理能力（`RegisterTextHandler`）及媒体缺省处理能力（`RegisterMediaHandler`）；`/help` 与设置页候选项均联动部署级 `DISABLED_MODULES` 与用户级 `users.disabled_modules` 动态过滤，绝不绕过模块开关。
+  - **拆分式缺省路由（默认静默）**：表 `messenger_inbound_settings` 按 `user_id` 分别保存 `default_text_module`（消息缺省模块）与 `default_media_module`（媒体缺省模块），默认均为空；未设置缺省模块（或对应模块已被用户停用）时，非 `/` 的普通纯文本或媒体附件**完全静默（不回复、不写入）**；设置后则自动路由至对应模块（首批接入：`clipboard` `/clipboard` + 消息缺省、`planner` `/planner` + 消息缺省、`storage` `/storage` + 媒体缺省）。
+  - 提供仅限 OIDC 会话的管理接口 `GET / PUT /api/v1/messenger/inbound-settings`，并在前端「消息与推送 → 指令交互」Tab 中提供缺省路由配置与动态可用指令菜单展示。
 
 ### 3. 全局调度引擎（`core/scheduler`）
 

@@ -104,6 +104,7 @@ func newWithDeps(
 	uiFS fs.FS,
 ) *App {
 	msgSvc.RegisterPermissions(authSvc.Permissions())
+	msgSvc.SetUserLoader(authSvc.GetUser)
 
 	enabledModules := make([]module.Module, 0, len(candidates))
 	enabledIDs := make([]string, 0, len(candidates))

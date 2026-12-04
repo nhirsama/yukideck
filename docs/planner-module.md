@@ -8,7 +8,7 @@
 - **单条独立推送**：每命中一个通知点（含逾期催办）独立向 `core/messenger` 的 `outbound` 渠道推送一条消息（干完一条删一条）。
 - **零空轮询与可靠送达**：采用 PostgreSQL 部分 B-Tree 索引（`WHERE status = 'pending' AND next_trigger_at IS NOT NULL`）配合 Go 事件驱动单 `time.Timer` 精确唤醒；将**正常提醒、失败退避重试、逾期催办、定时暂停恢复**全部统一收敛至 `next_trigger_at`，保持常数级调度开销与 0% 空轮询。
 - **可观测诊断留痕**：推送日志与终态去重解耦，完整记录成功、退避重试、最终失败与各类跳过原因，避免黑盒静默丢失。
-- **TG 双向交互**：本期留空不写，保留 `Module.RegisterCommands` 扩展位供后续微调。
+- **IM 无状态指令交互**：通过 `RegisterCommands` 接入平台 `core/messenger`，提供 `/planner <标题>`（单行仅标题，换行后剩余内容自动作为备注，不做复杂提醒时间解析）以及可选作为「消息缺省模块」，快速创建纯待办并复用用户全局默认时区。
 
 ---
 

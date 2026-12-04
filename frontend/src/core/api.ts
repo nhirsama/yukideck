@@ -122,6 +122,12 @@ export type {
   UpsertChannelInput as UpsertChannelPayload,
   PushEndpointView as PushEndpoint,
   UpsertPushEndpointInput as UpsertPushEndpointPayload,
+  InboundSettingsView as InboundSettings,
+  UpdateInboundSettingsInput as UpdateInboundSettingsPayload,
+  CommandInfo,
+  TextCandidateInfo,
+  MediaCandidateInfo,
+  InboundSettingsResponse,
 } from './generated/messenger.gen';
 
 import type { AppMeta } from './generated/app.gen';
@@ -140,6 +146,8 @@ import type {
   UpsertChannelInput as UpsertChannelPayload,
   PushEndpointView as PushEndpoint,
   UpsertPushEndpointInput as UpsertPushEndpointPayload,
+  UpdateInboundSettingsInput as UpdateInboundSettingsPayload,
+  InboundSettingsResponse,
 } from './generated/messenger.gen';
 
 export type Capability = 'outbound' | 'inbound';
@@ -216,4 +224,12 @@ export const coreApi = {
     }),
   deletePushEndpoint: (id: number) =>
     request<{ ok: boolean }>(`/api/v1/messenger/push-endpoints/${id}`, { method: 'DELETE' }),
+
+  getInboundSettings: () =>
+    request<InboundSettingsResponse>('/api/v1/messenger/inbound-settings'),
+  updateInboundSettings: (payload: UpdateInboundSettingsPayload) =>
+    request<InboundSettingsResponse>('/api/v1/messenger/inbound-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 };

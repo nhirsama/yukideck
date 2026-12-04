@@ -46,6 +46,7 @@ type Service struct {
 	publicBaseURL string
 	sendTimeout   time.Duration
 	retryBackoffs []time.Duration
+	userLoader    func(ctx context.Context, userID int64) (*auth.User, error)
 	logger        *slog.Logger
 }
 
@@ -76,6 +77,12 @@ func NewService(
 // SetRetryBackoffs overrides transport-level short retry delays (primarily for deterministic tests).
 func (s *Service) SetRetryBackoffs(backoffs []time.Duration) {
 	s.retryBackoffs = append([]time.Duration(nil), backoffs...)
+}
+
+// SetUserLoader injects a read-only user lookup so inbound webhooks and settings can respect
+// per-user preferences (disabled modules and global default timezone) without coupling to auth internals.
+func (s *Service) SetUserLoader(fn func(ctx context.Context, userID int64) (*auth.User, error)) {
+	s.userLoader = fn
 }
 
 func (s *Service) CommandBus() *CommandBus { return s.bus }
@@ -533,7 +540,98 @@ func (s *Service) DispatchPushEndpoint(ctx context.Context, userID int64, slug s
 	return s.DispatchResolvedPushEndpoint(ctx, ep, msg)
 }
 
-// --- Inbound Webhook ---
+// --- Inbound Interaction Settings & Webhook ---
+
+func (s *Service) loadUserDisabledModules(ctx context.Context, userID int64) (map[string]struct{}, *auth.User) {
+	var user *auth.User
+	if u, ok := auth.UserFromContext(ctx); ok && u != nil && u.ID == userID {
+		user = u
+	} else if s.userLoader != nil {
+		loaded, err := s.userLoader(ctx, userID)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to load user preferences for messenger", "user_id", userID, "err", err)
+			}
+		} else if loaded != nil {
+			user = loaded
+		}
+	}
+	if user == nil || len(user.DisabledModules) == 0 {
+		return nil, user
+	}
+	set := make(map[string]struct{}, len(user.DisabledModules))
+	for _, id := range user.DisabledModules {
+		norm := strings.ToLower(strings.TrimSpace(id))
+		if norm != "" {
+			set[norm] = struct{}{}
+		}
+	}
+	return set, user
+}
+
+func (s *Service) GetInboundSettings(ctx context.Context, userID int64) (*InboundSettingsResponse, error) {
+	rec, err := s.store.GetInboundSettings(ctx, userID)
+	if err != nil {
+		return nil, httpx.Internal("查询指令交互配置失败", err)
+	}
+	view := InboundSettingsView{}
+	if rec != nil {
+		view.DefaultTextModule = rec.DefaultTextModule
+		view.DefaultMediaModule = rec.DefaultMediaModule
+		ts := rec.UpdatedAt
+		view.UpdatedAt = &ts
+	}
+	disabled, _ := s.loadUserDisabledModules(ctx, userID)
+	return &InboundSettingsResponse{
+		Settings:        view,
+		TextCandidates:  s.bus.ListTextCandidates(disabled),
+		MediaCandidates: s.bus.ListMediaCandidates(disabled),
+		Commands:        s.bus.ListCommands(disabled),
+	}, nil
+}
+
+func (s *Service) UpdateInboundSettings(ctx context.Context, userID int64, in UpdateInboundSettingsInput) (*InboundSettingsResponse, error) {
+	textMod := strings.ToLower(strings.TrimSpace(in.DefaultTextModule))
+	mediaMod := strings.ToLower(strings.TrimSpace(in.DefaultMediaModule))
+
+	disabled, _ := s.loadUserDisabledModules(ctx, userID)
+	if textMod != "" {
+		if !s.bus.HasTextCandidate(textMod) {
+			return nil, httpx.BadRequest("无效的消息缺省模块: " + textMod)
+		}
+		if isModuleDisabled(textMod, disabled) {
+			return nil, httpx.BadRequest("模块当前已停用，无法设为消息缺省模块: " + textMod)
+		}
+	}
+	if mediaMod != "" {
+		if !s.bus.HasMediaCandidate(mediaMod) {
+			return nil, httpx.BadRequest("无效的媒体缺省模块: " + mediaMod)
+		}
+		if isModuleDisabled(mediaMod, disabled) {
+			return nil, httpx.BadRequest("模块当前已停用，无法设为媒体缺省模块: " + mediaMod)
+		}
+	}
+
+	saved, err := s.store.UpsertInboundSettings(ctx, InboundSettingsRecord{
+		UserID:             userID,
+		DefaultTextModule:  textMod,
+		DefaultMediaModule: mediaMod,
+	})
+	if err != nil {
+		return nil, httpx.Internal("保存指令交互配置失败", err)
+	}
+	ts := saved.UpdatedAt
+	return &InboundSettingsResponse{
+		Settings: InboundSettingsView{
+			DefaultTextModule:  saved.DefaultTextModule,
+			DefaultMediaModule: saved.DefaultMediaModule,
+			UpdatedAt:          &ts,
+		},
+		TextCandidates:  s.bus.ListTextCandidates(disabled),
+		MediaCandidates: s.bus.ListMediaCandidates(disabled),
+		Commands:        s.bus.ListCommands(disabled),
+	}, nil
+}
 
 func (s *Service) HandleWebhook(ctx context.Context, driverType string, channelID int64, r *http.Request) error {
 	rec, err := s.store.GetChannelByID(ctx, channelID)
@@ -566,7 +664,27 @@ func (s *Service) HandleWebhook(ctx context.Context, driverType string, channelI
 	ev.ChannelID = rec.ID
 	ev.ChannelType = rec.Type
 
-	reply, err := s.bus.Dispatch(ctx, ev)
+	disabled, user := s.loadUserDisabledModules(ctx, rec.UserID)
+	if user != nil {
+		ctx = auth.WithUser(ctx, user)
+	}
+
+	opts := DispatchOptions{
+		DisabledModules: disabled,
+	}
+	if s.store != nil {
+		settings, settingsErr := s.store.GetInboundSettings(ctx, rec.UserID)
+		if settingsErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to load inbound settings", "user_id", rec.UserID, "err", settingsErr)
+			}
+		} else if settings != nil {
+			opts.DefaultTextModule = settings.DefaultTextModule
+			opts.DefaultMediaModule = settings.DefaultMediaModule
+		}
+	}
+
+	reply, err := s.bus.DispatchWithOptions(ctx, ev, opts)
 	if err != nil {
 		reply = &Message{Content: "执行失败: " + err.Error()}
 	}

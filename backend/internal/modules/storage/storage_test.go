@@ -377,26 +377,49 @@ func TestStorageOperationsAndGuardrails(t *testing.T) {
 		t.Fatalf("DeleteEntries: deleted=%d err=%v", delCnt, err)
 	}
 
-	// 6. CommandBus Telegram image upload handler
+	// 6. CommandBus image upload handler (silent by default, explicit /storage & configured media default both work)
 	bus := messenger.NewCommandBus()
 	mod := &Module{svc: svc, handler: h}
 	mod.RegisterCommands(bus)
 
-	reply, err := bus.Dispatch(ctx, &messenger.IncomingEvent{
-		UserID: 1,
-		Attachments: []messenger.Attachment{
-			{
-				Type:     "image",
-				FileName: "tg.jpg",
-				MimeType: "image/jpeg",
-				Download: func(_ context.Context, _ int64) ([]byte, error) {
-					return buildTestJPEGWithExifAndComment(), nil
-				},
-			},
+	imgAtt := messenger.Attachment{
+		Type:     "image",
+		FileName: "tg.jpg",
+		MimeType: "image/jpeg",
+		Download: func(_ context.Context, _ int64) ([]byte, error) {
+			return buildTestJPEGWithExifAndComment(), nil
 		},
+	}
+
+	// Without default_media_module configured, plain image stays silent.
+	silentReply, err := bus.Dispatch(ctx, &messenger.IncomingEvent{
+		UserID:      1,
+		ChannelType: "telegram",
+		Attachments: []messenger.Attachment{imgAtt},
 	})
+	if err != nil || silentReply != nil {
+		t.Fatalf("expected silent reply without media default, got %+v err=%v", silentReply, err)
+	}
+
+	// Explicit /storage command with image attachment uploads immediately.
+	cmdReply, err := bus.Dispatch(ctx, &messenger.IncomingEvent{
+		UserID:      1,
+		ChannelType: "telegram",
+		Command:     "storage",
+		Attachments: []messenger.Attachment{imgAtt},
+	})
+	if err != nil || cmdReply == nil || !strings.Contains(cmdReply.Content, "https://img.example.com/telegram/") {
+		t.Fatalf("expected explicit /storage upload reply, got %+v err=%v", cmdReply, err)
+	}
+
+	// With default_media_module=storage, plain image uploads automatically.
+	reply, err := bus.DispatchWithOptions(ctx, &messenger.IncomingEvent{
+		UserID:      1,
+		ChannelType: "telegram",
+		Attachments: []messenger.Attachment{imgAtt},
+	}, messenger.DispatchOptions{DefaultMediaModule: "storage"})
 	if err != nil || reply == nil || !strings.Contains(reply.Content, "https://img.example.com/telegram/") {
-		t.Fatalf("expected TG image upload reply with direct URL, got %+v err=%v", reply, err)
+		t.Fatalf("expected default media image upload reply with direct URL, got %+v err=%v", reply, err)
 	}
 }
 

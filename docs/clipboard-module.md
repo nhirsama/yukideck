@@ -4,7 +4,7 @@
 
 在 YukiDeck 中接入垂直切片模块 **`clipboard`（云剪切板）**，提供一个面向个人跨设备（手机 / 桌面端）的极简纯文本云端中转与实时编辑工作区：
 
-- **严格模块化边界**：后端位于 `backend/internal/modules/clipboard`，前端位于 `frontend/src/modules/clipboard`，仅依赖平台 `core/*`，**严禁** import 兄弟模块；数据严格按 `user_id` 隔离，全部接口仅认 OIDC 浏览器会话（本期不开放 API Key、不接入 TG Bot、不提供免登录公开分享）。
+- **严格模块化边界**：后端位于 `backend/internal/modules/clipboard`，前端位于 `frontend/src/modules/clipboard`，仅依赖平台 `core/*`，**严禁** import 兄弟模块；数据严格按 `user_id` 隔离，HTTP 管理接口仅认 OIDC 浏览器会话（不开放 API Key、不提供免登录公开分享）；同时通过 `RegisterCommands` 接入平台 `core/messenger` 无状态指令交互（支持 `/clipboard <内容>` 以及可选作为「消息缺省模块」，写入时遵循 `CLIPBOARD_MAX_BYTES` 与默认 24 小时有效期并自动触发网页端 SSE 同步）。
 - **纯文本极简单实体**：图片与文件由图床模块（`storage`）承担，剪切板聚焦纯文本。无标题、无语言下拉框、无冗余分类字段，仅保留「正文 + 星标置顶 + 手动排序 + 到期时间 + 乐观锁版本号」。
 - **可控有效期与随时续期**：新建默认有效期 **24 小时**，到期前随时可修改或延长到期时间，单次设置上限为「**当前时间 + 1 年**」；超过到期时间后即刻不可见并由后台定时物理清理。
 - **服务端安全护栏**：通过环境变量 `CLIPBOARD_MAX_BYTES`（默认 **256 KiB** / `262144` 字节）限制单条文本 UTF-8 字节上限，保护服务器内存、数据库与 SSE 推送通道。

@@ -22,17 +22,19 @@ import (
 )
 
 type memStore struct {
-	mu        sync.Mutex
-	nextChID  int64
-	nextEpID  int64
-	channels  map[int64]messenger.ChannelRecord
-	endpoints map[int64]messenger.PushEndpointRecord
+	mu              sync.Mutex
+	nextChID        int64
+	nextEpID        int64
+	channels        map[int64]messenger.ChannelRecord
+	endpoints       map[int64]messenger.PushEndpointRecord
+	inboundSettings map[int64]messenger.InboundSettingsRecord
 }
 
 func newMemStore() *memStore {
 	return &memStore{
-		channels:  make(map[int64]messenger.ChannelRecord),
-		endpoints: make(map[int64]messenger.PushEndpointRecord),
+		channels:        make(map[int64]messenger.ChannelRecord),
+		endpoints:       make(map[int64]messenger.PushEndpointRecord),
+		inboundSettings: make(map[int64]messenger.InboundSettingsRecord),
 	}
 }
 
@@ -177,6 +179,26 @@ func (m *memStore) DeletePushEndpoint(_ context.Context, userID, id int64) error
 		delete(m.endpoints, id)
 	}
 	return nil
+}
+
+func (m *memStore) GetInboundSettings(_ context.Context, userID int64) (*messenger.InboundSettingsRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.inboundSettings[userID]
+	if !ok {
+		return nil, nil
+	}
+	cp := r
+	return &cp, nil
+}
+
+func (m *memStore) UpsertInboundSettings(_ context.Context, rec messenger.InboundSettingsRecord) (*messenger.InboundSettingsRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec.UpdatedAt = time.Now()
+	m.inboundSettings[rec.UserID] = rec
+	cp := rec
+	return &cp, nil
 }
 
 type outboundOnlyDriver struct {
@@ -674,4 +696,218 @@ func TestTransportRetryTransientAndPermanentFastFail(t *testing.T) {
 		t.Fatalf("expected 2 attempts for rate_429, got %d", calls)
 	}
 	mu.Unlock()
+}
+
+func TestInboundSettingsDefaultRoutingAndSilentMode(t *testing.T) {
+	box, _ := crypto.NewBox(bytes.Repeat([]byte{0x66}, 32))
+	store := newMemStore()
+
+	var tgMu sync.Mutex
+	var tgSent []string
+	var registeredSecret string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		tgMu.Lock()
+		defer tgMu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/setWebhook"):
+			registeredSecret, _ = body["secret_token"].(string)
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			txt, _ := body["text"].(string)
+			tgSent = append(tgSent, txt)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+	}))
+	defer tgSrv.Close()
+
+	tgDriver := drivers.NewTelegramDriver(5 * time.Second)
+	tgDriver.APIBaseURL = tgSrv.URL
+	reg := messenger.NewRegistry()
+	reg.Register(tgDriver)
+
+	bus := messenger.NewCommandBus()
+	bus.RegisterCommand(messenger.CommandSpec{
+		Command:     "clipboard",
+		Usage:       "/clipboard <内容>",
+		Description: "写入云剪切板",
+		ModuleID:    "clipboard",
+		ModuleName:  "剪切板",
+		Handler: func(_ context.Context, ev *messenger.IncomingEvent) (*messenger.Message, error) {
+			return &messenger.Message{Content: "CLIP:" + ev.Args}, nil
+		},
+	})
+	bus.RegisterTextHandler(messenger.TextHandlerSpec{
+		ModuleID:    "clipboard",
+		ModuleName:  "剪切板",
+		Description: "默认写入剪切板",
+		Handler: func(_ context.Context, ev *messenger.IncomingEvent) (*messenger.Message, error) {
+			return &messenger.Message{Content: "DEF_CLIP:" + ev.Text}, nil
+		},
+	})
+	bus.RegisterCommand(messenger.CommandSpec{
+		Command:     "planner",
+		Usage:       "/planner <标题>",
+		Description: "写入待办",
+		ModuleID:    "planner",
+		ModuleName:  "日程与提醒",
+		Handler: func(_ context.Context, ev *messenger.IncomingEvent) (*messenger.Message, error) {
+			return &messenger.Message{Content: "PLAN:" + ev.Args}, nil
+		},
+	})
+	bus.RegisterMediaHandler(messenger.MediaHandlerSpec{
+		ModuleID:    "storage",
+		ModuleName:  "图床管理",
+		MediaTypes:  []string{"image"},
+		Description: "默认上传图片",
+		Handler: func(_ context.Context, ev *messenger.IncomingEvent) (*messenger.Message, error) {
+			return &messenger.Message{Content: "IMG:" + ev.Attachments[0].FileName}, nil
+		},
+	})
+
+	var userMu sync.Mutex
+	disabledModules := []string{}
+	svc := messenger.NewService(store, reg, bus, box, "https://deck.example.com", 5*time.Second, nil)
+	svc.SetUserLoader(func(_ context.Context, userID int64) (*auth.User, error) {
+		userMu.Lock()
+		defer userMu.Unlock()
+		return &auth.User{
+			ID:              userID,
+			Username:        "yuki",
+			Timezone:        auth.DefaultTimezone,
+			DisabledModules: append([]string{}, disabledModules...),
+		}, nil
+	})
+
+	ctx := context.Background()
+	ch, err := svc.CreateChannel(ctx, 1, messenger.UpsertChannelInput{
+		Type:              "telegram",
+		Name:              "My TG",
+		EnableOutbound:    true,
+		EnableInbound:     true,
+		IsDefaultOutbound: true,
+		Enabled:           true,
+		Config:            map[string]any{"bot_token": "123456:TESTTOKEN", "chat_id": "999001"},
+	})
+	if err != nil {
+		t.Fatalf("CreateChannel: %v", err)
+	}
+
+	h := messenger.NewHandler(svc, 1<<20, nil)
+	r := chi.NewRouter()
+	r.Route("/api/v1/messenger", func(mr chi.Router) {
+		mr.Route("/webhook", h.RegisterPublicWebhookRoutes)
+		mr.Group(func(pr chi.Router) {
+			pr.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					userMu.Lock()
+					u := &auth.User{
+						ID:              1,
+						Username:        "yuki",
+						Timezone:        auth.DefaultTimezone,
+						DisabledModules: append([]string{}, disabledModules...),
+					}
+					userMu.Unlock()
+					next.ServeHTTP(w, req.WithContext(auth.WithUser(req.Context(), u)))
+				})
+			})
+			h.RegisterProtectedRoutes(pr)
+		})
+	})
+
+	postTG := func(payload string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/messenger/webhook/telegram/1", strings.NewReader(payload))
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", registeredSecret)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("webhook status %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	_ = ch
+
+	// 1. By default, no default modules are configured -> plain text and media are completely silent.
+	postTG(`{"message":{"chat":{"id":999001},"text":"just chatting"}}`)
+	postTG(`{"message":{"chat":{"id":999001},"photo":[{"file_id":"f1","file_size":100}]}}`)
+	tgMu.Lock()
+	if len(tgSent) != 0 {
+		t.Fatalf("expected silent mode with no replies, got %+v", tgSent)
+	}
+	tgMu.Unlock()
+
+	// 2. ParseSlashCommand supports multiline args cleanly.
+	cmd, args := messenger.ParseSlashCommand("/planner\n第一行标题\n第二行备注")
+	if cmd != "planner" || args != "第一行标题\n第二行备注" {
+		t.Fatalf("ParseSlashCommand multiline = (%q, %q)", cmd, args)
+	}
+
+	// 3. Configure default_text_module=clipboard & default_media_module=storage via HTTP API.
+	badPut := httptest.NewRequest(http.MethodPut, "/api/v1/messenger/inbound-settings", strings.NewReader(`{"default_text_module":"unknown"}`))
+	badRec := httptest.NewRecorder()
+	r.ServeHTTP(badRec, badPut)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown default_text_module, got %d", badRec.Code)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/messenger/inbound-settings", strings.NewReader(`{"default_text_module":"clipboard","default_media_module":"storage"}`))
+	putRec := httptest.NewRecorder()
+	r.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PUT inbound-settings, got %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	// Now plain text & photo route to configured defaults.
+	postTG(`{"message":{"chat":{"id":999001},"text":"save me"}}`)
+	postTG(`{"message":{"chat":{"id":999001},"photo":[{"file_id":"f2","file_size":100}]}}`)
+	tgMu.Lock()
+	if len(tgSent) != 2 || tgSent[0] != "DEF_CLIP:save me" || tgSent[1] != "IMG:telegram-photo.jpg" {
+		t.Fatalf("expected default routing replies, got %+v", tgSent)
+	}
+	tgSent = nil
+	tgMu.Unlock()
+
+	// 4. Disabling clipboard at user level hides it from /help, blocks /clipboard, and silences default text routing.
+	userMu.Lock()
+	disabledModules = []string{"clipboard"}
+	userMu.Unlock()
+
+	postTG(`{"message":{"chat":{"id":999001},"text":"/help"}}`)
+	postTG(`{"message":{"chat":{"id":999001},"text":"/clipboard secret"}}`)
+	postTG(`{"message":{"chat":{"id":999001},"text":"should stay silent"}}`)
+
+	tgMu.Lock()
+	if len(tgSent) != 2 {
+		t.Fatalf("expected 2 replies (/help + disabled /clipboard) and 1 silent text, got %+v", tgSent)
+	}
+	if strings.Contains(tgSent[0], "/clipboard") || !strings.Contains(tgSent[0], "/planner") {
+		t.Fatalf("expected /help to hide disabled clipboard and keep planner, got: %s", tgSent[0])
+	}
+	if !strings.Contains(tgSent[1], "已停用") {
+		t.Fatalf("expected disabled module warning on /clipboard, got: %s", tgSent[1])
+	}
+	tgMu.Unlock()
+
+	// 5. GET /inbound-settings filters out disabled modules from candidates and commands.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/messenger/inbound-settings", nil)
+	getRec := httptest.NewRecorder()
+	r.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET inbound-settings: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var resp messenger.InboundSettingsResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode inbound-settings: %v", err)
+	}
+	if resp.Settings.DefaultTextModule != "clipboard" {
+		t.Fatalf("expected saved setting preserved as clipboard, got %q", resp.Settings.DefaultTextModule)
+	}
+	if len(resp.TextCandidates) != 0 {
+		t.Fatalf("expected disabled clipboard excluded from text_candidates, got %+v", resp.TextCandidates)
+	}
+	for _, c := range resp.Commands {
+		if c.ModuleID == "clipboard" {
+			t.Fatalf("expected disabled clipboard command hidden, got %+v", resp.Commands)
+		}
+	}
 }

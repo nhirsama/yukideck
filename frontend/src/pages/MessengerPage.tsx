@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -9,17 +9,21 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Image,
   KeyRound,
+  MessageSquareText,
   Pause,
   Play,
   Plus,
   Send,
+  Terminal,
   Trash2,
   Webhook,
   X,
 } from 'lucide-react';
+import { InfoTooltip } from '@/components/InfoTooltip';
 import { LoadingState } from '@/components/LoadingState';
-import { Select } from '@/components/Select';
+import { Select, type SelectOption } from '@/components/Select';
 import { useToast } from '@/components/Toast';
 import { Tooltip } from '@/components/Tooltip';
 import {
@@ -35,7 +39,7 @@ import {
 import { useAuth } from '@/core/auth';
 import { formatDateTimeInTimezone, getActiveUserTimezone } from '@/core/timezone';
 
-type TabKey = 'channels' | 'push-endpoints';
+type TabKey = 'channels' | 'push-endpoints' | 'commands';
 type CapFilter = 'all' | Capability;
 
 export function MessengerPage() {
@@ -60,9 +64,22 @@ export function MessengerPage() {
         >
           推送终结点
         </button>
+        <button
+          type="button"
+          onClick={() => setTab('commands')}
+          className={`yd-tab ${tab === 'commands' ? 'yd-tab-active' : 'yd-tab-idle'}`}
+        >
+          指令交互
+        </button>
       </div>
 
-      {tab === 'channels' ? <ChannelsSection /> : <PushEndpointsSection />}
+      {tab === 'channels' ? (
+        <ChannelsSection />
+      ) : tab === 'push-endpoints' ? (
+        <PushEndpointsSection />
+      ) : (
+        <InboundCommandsSection onOpenChannels={() => setTab('channels')} />
+      )}
     </div>
   );
 }
@@ -1084,5 +1101,299 @@ function PushEndpointForm({
         </div>
       </div>
     </form>
+  );
+}
+
+function InboundCommandsSection({ onOpenChannels }: { onOpenChannels: () => void }) {
+  const qc = useQueryClient();
+  const { showToast } = useToast();
+  const { user } = useAuth();
+  const userTimeZone = getActiveUserTimezone();
+
+  const disabledKey = (user?.disabled_modules ?? []).join(',');
+  const { data, isLoading } = useQuery({
+    queryKey: ['messenger', 'inbound-settings', disabledKey],
+    queryFn: coreApi.getInboundSettings,
+  });
+
+  const { data: inboundChannelsData } = useQuery({
+    queryKey: ['messenger', 'channels', 'inbound'],
+    queryFn: () => coreApi.listChannels('inbound'),
+  });
+  const activeInboundChannels = useMemo(
+    () => (inboundChannelsData?.channels ?? []).filter((ch) => ch.enabled && ch.enable_inbound),
+    [inboundChannelsData?.channels],
+  );
+
+  const [defaultText, setDefaultText] = useState('');
+  const [defaultMedia, setDefaultMedia] = useState('');
+  const [copiedCmd, setCopiedCmd] = useState('');
+
+  useEffect(() => {
+    if (!data) return;
+    setDefaultText(data.settings.default_text_module || '');
+    setDefaultMedia(data.settings.default_media_module || '');
+  }, [data]);
+
+  const textCandidates = data?.text_candidates ?? [];
+  const mediaCandidates = data?.media_candidates ?? [];
+  const commands = data?.commands ?? [];
+  const savedText = data?.settings.default_text_module ?? '';
+  const savedMedia = data?.settings.default_media_module ?? '';
+
+  const textOptionSet = useMemo(
+    () => new Set(textCandidates.map((c) => c.module_id)),
+    [textCandidates],
+  );
+  const mediaOptionSet = useMemo(
+    () => new Set(mediaCandidates.map((c) => c.module_id)),
+    [mediaCandidates],
+  );
+
+  const textUnavailable = Boolean(savedText) && !textOptionSet.has(savedText);
+  const mediaUnavailable = Boolean(savedMedia) && !mediaOptionSet.has(savedMedia);
+
+  const textOptions: SelectOption[] = useMemo(() => {
+    const opts: SelectOption[] = [
+      { value: '', label: '不启用（静默）' },
+      ...textCandidates.map((c) => ({
+        value: c.module_id,
+        label: c.module_name,
+      })),
+    ];
+    if (defaultText && !textOptionSet.has(defaultText)) {
+      opts.push({
+        value: defaultText,
+        label: `${defaultText}（已停用）`,
+      });
+    }
+    return opts;
+  }, [textCandidates, textOptionSet, defaultText]);
+
+  const mediaOptions: SelectOption[] = useMemo(() => {
+    const opts: SelectOption[] = [
+      { value: '', label: '不启用（静默）' },
+      ...mediaCandidates.map((c) => ({
+        value: c.module_id,
+        label: c.module_name,
+      })),
+    ];
+    if (defaultMedia && !mediaOptionSet.has(defaultMedia)) {
+      opts.push({
+        value: defaultMedia,
+        label: `${defaultMedia}（已停用）`,
+      });
+    }
+    return opts;
+  }, [mediaCandidates, mediaOptionSet, defaultMedia]);
+
+  const isDirty = defaultText !== savedText || defaultMedia !== savedMedia;
+  const hasInvalidSelection =
+    (Boolean(defaultText) && !textOptionSet.has(defaultText)) ||
+    (Boolean(defaultMedia) && !mediaOptionSet.has(defaultMedia));
+
+  const saveMut = useMutation({
+    mutationFn: () =>
+      coreApi.updateInboundSettings({
+        default_text_module: defaultText,
+        default_media_module: defaultMedia,
+      }),
+    onSuccess: (updated) => {
+      qc.setQueryData(['messenger', 'inbound-settings', disabledKey], updated);
+      showToast('指令交互配置已保存');
+    },
+    onError: (err: Error) => showToast(`保存失败：${err.message}`, 'error'),
+  });
+
+  const handleCopyCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(`/${cmd}`);
+      setCopiedCmd(cmd);
+      setTimeout(() => setCopiedCmd(''), 1500);
+      showToast(`已复制 /${cmd}`);
+    } catch {
+      showToast('复制失败，请手动复制', 'error');
+    }
+  };
+
+  if (isLoading) {
+    return <LoadingState label="正在加载指令交互配置..." variant="section" />;
+  }
+
+  const updatedLabel = data?.settings.updated_at
+    ? formatDateTimeInTimezone(data.settings.updated_at, userTimeZone)
+    : '';
+
+  return (
+    <div className="space-y-4">
+      {/* Default Routing Config Card */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          saveMut.mutate();
+        }}
+        className="yd-card p-4 sm:p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-zinc-200/70">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-medium text-zinc-900">缺省路由</h3>
+            <InfoTooltip
+              ariaLabel="缺省路由说明"
+              content="设置不带 / 发送时的默认去向。默认均不选择，非指令消息与媒体保持静默；若所选模块已停用，运行时自动静默。"
+            />
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {updatedLabel && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 tabular-nums">
+                <Clock className="h-3 w-3 text-zinc-300" />
+                <span className="font-mono text-zinc-500">{updatedLabel}</span>
+              </span>
+            )}
+            {activeInboundChannels.length > 0 ? (
+              <span className="yd-badge yd-badge-emerald">
+                <ArrowDownLeft className="h-3 w-3" />
+                {activeInboundChannels.length} 个接收渠道
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenChannels}
+                className="yd-btn-secondary text-xs"
+              >
+                <ArrowDownLeft className="h-3.5 w-3.5" />
+                开启接收渠道
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-zinc-200/80 bg-[#f8fafc]/60 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MessageSquareText className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+                <span className="text-[13px] font-medium text-zinc-800">消息缺省模块</span>
+                <InfoTooltip
+                  ariaLabel="消息缺省模块说明"
+                  content="发送不带 / 的纯文本消息时的默认路由目标，不选则静默。"
+                />
+              </div>
+              {textUnavailable && (
+                <span className="yd-badge yd-badge-amber shrink-0">已停用</span>
+              )}
+            </div>
+
+            <Select
+              value={defaultText}
+              onChange={setDefaultText}
+              options={textOptions}
+              size="md"
+              ariaLabel="消息缺省模块"
+              className="w-full"
+            />
+          </div>
+
+          <div className="rounded-xl border border-zinc-200/80 bg-[#f8fafc]/60 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Image className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+                <span className="text-[13px] font-medium text-zinc-800">媒体缺省模块</span>
+                <InfoTooltip
+                  ariaLabel="媒体缺省模块说明"
+                  content="直接发送图片等媒体附件时的默认路由目标，不选则静默。"
+                />
+              </div>
+              {mediaUnavailable && (
+                <span className="yd-badge yd-badge-amber shrink-0">已停用</span>
+              )}
+            </div>
+
+            <Select
+              value={defaultMedia}
+              onChange={setDefaultMedia}
+              options={mediaOptions}
+              size="md"
+              ariaLabel="媒体缺省模块"
+              className="w-full"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-3 border-t border-zinc-200/70">
+          {isDirty && (
+            <button
+              type="button"
+              onClick={() => {
+                setDefaultText(savedText);
+                setDefaultMedia(savedMedia);
+              }}
+              className="yd-btn-secondary"
+            >
+              重置
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={saveMut.isPending || !isDirty || hasInvalidSelection}
+            className="yd-btn-primary"
+          >
+            {saveMut.isPending ? '保存中...' : '保存配置'}
+          </button>
+        </div>
+      </form>
+
+      {/* Available Commands Reference */}
+      <div className="yd-card overflow-hidden">
+        <div className="px-4 py-3 border-b border-zinc-100 flex items-center gap-2">
+          <Terminal className="h-4 w-4 text-sky-600" />
+          <h3 className="text-sm font-medium text-zinc-900">可用指令</h3>
+          <span className="yd-badge yd-badge-neutral">{commands.length}</span>
+          <InfoTooltip
+            ariaLabel="可用指令说明"
+            content="按当前已启用模块动态生成，与在 IM 中发送 /help 返回的菜单一致。"
+          />
+        </div>
+
+        {commands.length === 0 ? (
+          <div className="p-8 text-center text-xs text-zinc-400">暂无可用指令</div>
+        ) : (
+          <div className="divide-y divide-zinc-100">
+            {commands.map((cmd) => (
+              <div
+                key={cmd.command}
+                className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 hover:bg-[#f8fafc]/70 transition-colors"
+              >
+                <div className="min-w-0 flex flex-wrap items-center gap-2">
+                  <code className="yd-code font-semibold text-sky-700">/{cmd.command}</code>
+                  <span
+                    className={`yd-badge ${
+                      cmd.module_id === 'core' ? 'yd-badge-neutral' : 'yd-badge-sky'
+                    }`}
+                  >
+                    {cmd.module_name}
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-500">{cmd.usage}</span>
+                  <InfoTooltip ariaLabel={`/${cmd.command} 说明`} content={cmd.description} />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopyCommand(cmd.command)}
+                  className="yd-btn-ghost py-1 px-2 text-xs shrink-0"
+                >
+                  {copiedCmd === cmd.command ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedCmd === cmd.command ? '已复制' : '复制'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

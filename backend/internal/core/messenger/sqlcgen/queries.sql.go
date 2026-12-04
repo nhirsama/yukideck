@@ -194,6 +194,24 @@ func (q *Queries) GetChannelByID(ctx context.Context, id int64) (UserChannel, er
 	return i, err
 }
 
+const getInboundSettings = `-- name: GetInboundSettings :one
+SELECT user_id, default_text_module, default_media_module, updated_at
+FROM messenger_inbound_settings
+WHERE user_id = $1
+`
+
+func (q *Queries) GetInboundSettings(ctx context.Context, userID int64) (MessengerInboundSetting, error) {
+	row := q.db.QueryRow(ctx, getInboundSettings, userID)
+	var i MessengerInboundSetting
+	err := row.Scan(
+		&i.UserID,
+		&i.DefaultTextModule,
+		&i.DefaultMediaModule,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getPushEndpoint = `-- name: GetPushEndpoint :one
 SELECT id, user_id, name, target_mode, target_channel_ids,
        enabled, last_called_at, created_at, updated_at, slug, payload_format
@@ -454,6 +472,35 @@ func (q *Queries) UpdatePushEndpoint(ctx context.Context, arg UpdatePushEndpoint
 		&i.UpdatedAt,
 		&i.Slug,
 		&i.PayloadFormat,
+	)
+	return i, err
+}
+
+const upsertInboundSettings = `-- name: UpsertInboundSettings :one
+INSERT INTO messenger_inbound_settings (
+    user_id, default_text_module, default_media_module, updated_at
+) VALUES ($1, $2, $3, NOW())
+ON CONFLICT (user_id) DO UPDATE SET
+    default_text_module = EXCLUDED.default_text_module,
+    default_media_module = EXCLUDED.default_media_module,
+    updated_at = NOW()
+RETURNING user_id, default_text_module, default_media_module, updated_at
+`
+
+type UpsertInboundSettingsParams struct {
+	UserID             int64
+	DefaultTextModule  string
+	DefaultMediaModule string
+}
+
+func (q *Queries) UpsertInboundSettings(ctx context.Context, arg UpsertInboundSettingsParams) (MessengerInboundSetting, error) {
+	row := q.db.QueryRow(ctx, upsertInboundSettings, arg.UserID, arg.DefaultTextModule, arg.DefaultMediaModule)
+	var i MessengerInboundSetting
+	err := row.Scan(
+		&i.UserID,
+		&i.DefaultTextModule,
+		&i.DefaultMediaModule,
+		&i.UpdatedAt,
 	)
 	return i, err
 }

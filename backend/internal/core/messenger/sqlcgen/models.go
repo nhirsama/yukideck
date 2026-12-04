@@ -22,6 +22,13 @@ type ApiKey struct {
 	UpdatedAt  time.Time
 }
 
+type MessengerInboundSetting struct {
+	UserID             int64
+	DefaultTextModule  string
+	DefaultMediaModule string
+	UpdatedAt          time.Time
+}
+
 type PushEndpoint struct {
 	ID               int64
 	UserID           int64

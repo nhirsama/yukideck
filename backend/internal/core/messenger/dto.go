@@ -99,3 +99,42 @@ type UpsertPushEndpointInput struct {
 	TargetChannelIDs []int64 `json:"target_channel_ids"`
 	Enabled          bool    `json:"enabled"`
 }
+
+type InboundSettingsView struct {
+	DefaultTextModule  string     `json:"default_text_module"`
+	DefaultMediaModule string     `json:"default_media_module"`
+	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
+}
+
+type UpdateInboundSettingsInput struct {
+	DefaultTextModule  string `json:"default_text_module"`
+	DefaultMediaModule string `json:"default_media_module"`
+}
+
+type CommandInfo struct {
+	Command     string `json:"command"`
+	Usage       string `json:"usage"`
+	Description string `json:"description"`
+	ModuleID    string `json:"module_id"`
+	ModuleName  string `json:"module_name"`
+}
+
+type TextCandidateInfo struct {
+	ModuleID    string `json:"module_id"`
+	ModuleName  string `json:"module_name"`
+	Description string `json:"description"`
+}
+
+type MediaCandidateInfo struct {
+	ModuleID    string   `json:"module_id"`
+	ModuleName  string   `json:"module_name"`
+	MediaTypes  []string `json:"media_types"`
+	Description string   `json:"description"`
+}
+
+type InboundSettingsResponse struct {
+	Settings        InboundSettingsView  `json:"settings"`
+	TextCandidates  []TextCandidateInfo  `json:"text_candidates"`
+	MediaCandidates []MediaCandidateInfo `json:"media_candidates"`
+	Commands        []CommandInfo        `json:"commands"`
+}

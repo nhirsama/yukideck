@@ -275,6 +275,13 @@ func (s *Service) Permissions() *PermissionRegistry {
 	return s.permReg
 }
 
+func (s *Service) GetUser(ctx context.Context, userID int64) (*User, error) {
+	if s == nil || s.store == nil || userID <= 0 {
+		return nil, nil
+	}
+	return s.store.FindByID(ctx, userID)
+}
+
 // SetKnownModuleIDs configures the deployed business module IDs allowed in user disabled_modules preferences.
 func (s *Service) SetKnownModuleIDs(ids []string) {
 	if len(ids) == 0 {

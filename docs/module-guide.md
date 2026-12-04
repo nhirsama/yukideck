@@ -26,7 +26,7 @@ YukiDeck 采用**垂直切片模块化单体**架构。新增一个业务模块�
 
 3. **注册模块**
    - 在 `backend/internal/app/registry.go` 的 `BuildModules` 中追加一行 `<id>.New(deps)`。
-   - 如需接入消息中枢或定时任务，分别实现 `RegisterCommands` / `RegisterJobs` 即可，无需改动核心底座代码。
+   - 如需接入消息中枢或定时任务，分别实现 `RegisterCommands` / `RegisterJobs` 即可，无需改动核心底座代码。其中 `RegisterCommands(bus)` 可按需组合调用 `RegisterCommand`（显式 `/指令`，自动同步至 `/help` 与前端「指令交互」菜单）、`RegisterTextHandler`（成为「消息缺省模块」候选）与 `RegisterMediaHandler`（成为「媒体缺省模块」候选，按 `ModuleID` 与 `MediaTypes` 注册）。
 
 ---
 

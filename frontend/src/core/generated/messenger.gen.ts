@@ -98,3 +98,36 @@ export interface UpsertPushEndpointInput {
   target_channel_ids: number /* int64 */[];
   enabled: boolean;
 }
+export interface InboundSettingsView {
+  default_text_module: string;
+  default_media_module: string;
+  updated_at?: string;
+}
+export interface UpdateInboundSettingsInput {
+  default_text_module: string;
+  default_media_module: string;
+}
+export interface CommandInfo {
+  command: string;
+  usage: string;
+  description: string;
+  module_id: string;
+  module_name: string;
+}
+export interface TextCandidateInfo {
+  module_id: string;
+  module_name: string;
+  description: string;
+}
+export interface MediaCandidateInfo {
+  module_id: string;
+  module_name: string;
+  media_types: string[];
+  description: string;
+}
+export interface InboundSettingsResponse {
+  settings: InboundSettingsView;
+  text_candidates: TextCandidateInfo[];
+  media_candidates: MediaCandidateInfo[];
+  commands: CommandInfo[];
+}

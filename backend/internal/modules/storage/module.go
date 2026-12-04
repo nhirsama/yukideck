@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -70,29 +71,60 @@ func (m *Module) RegisterPermissions(reg *auth.PermissionRegistry) {
 	}, nil)
 }
 
-// RegisterCommands hooks minimal image upload support into the platform CommandBus (e.g. sending a photo to Telegram Bot).
+// RegisterCommands hooks image upload support into the platform CommandBus (both explicit /storage and optional media default).
 func (m *Module) RegisterCommands(bus *messenger.CommandBus) {
-	bus.RegisterMediaHandler(messenger.MediaHandlerSpec{
-		MediaType:   "image",
+	bus.RegisterCommand(messenger.CommandSpec{
+		Command:     "storage",
+		Usage:       "/storage（配图说明发送）",
+		Description: "上传附带的图片到图床并返回直链",
 		ModuleID:    "storage",
-		Description: "直接发送图片自动无损去 EXIF 并上传到你的对象存储图床",
+		ModuleName:  "图床管理",
 		Handler: func(ctx context.Context, ev *messenger.IncomingEvent) (*messenger.Message, error) {
-			if len(ev.Attachments) == 0 || ev.Attachments[0].Download == nil {
-				return nil, nil
-			}
-			att := ev.Attachments[0]
-			data, err := att.Download(ctx, m.svc.ProxyMaxBytes())
-			if err != nil {
-				return nil, err
-			}
-			saved, err := m.svc.ProxyUpload(ctx, ev.UserID, data, att.FileName, att.MimeType, "telegram", "", false)
-			if err != nil {
-				return nil, err
-			}
-			return &messenger.Message{
-				Title:   "图床上传成功",
-				Content: fmt.Sprintf("直链：\n%s\n\nMarkdown：\n![](%s)", saved.URL, saved.URL),
-			}, nil
+			return m.handleInboundImage(ctx, ev, true)
 		},
 	})
+	bus.RegisterMediaHandler(messenger.MediaHandlerSpec{
+		ModuleID:    "storage",
+		ModuleName:  "图床管理",
+		MediaTypes:  []string{"image"},
+		Description: "发送图片自动无损去 EXIF 并上传到对象存储图床",
+		Handler: func(ctx context.Context, ev *messenger.IncomingEvent) (*messenger.Message, error) {
+			return m.handleInboundImage(ctx, ev, false)
+		},
+	})
+}
+
+func (m *Module) handleInboundImage(ctx context.Context, ev *messenger.IncomingEvent, explicit bool) (*messenger.Message, error) {
+	var att *messenger.Attachment
+	for i := range ev.Attachments {
+		if strings.EqualFold(ev.Attachments[i].Type, "image") && ev.Attachments[i].Download != nil {
+			att = &ev.Attachments[i]
+			break
+		}
+	}
+	if att == nil {
+		if explicit {
+			return &messenger.Message{
+				Content: "请附带图片并在图片说明中发送 /storage 上传图床。",
+			}, nil
+		}
+		return nil, nil
+	}
+
+	data, err := att.Download(ctx, m.svc.ProxyMaxBytes())
+	if err != nil {
+		return nil, err
+	}
+	dir := strings.TrimSpace(ev.ChannelType)
+	if dir == "" {
+		dir = "inbound"
+	}
+	saved, err := m.svc.ProxyUpload(ctx, ev.UserID, data, att.FileName, att.MimeType, dir, "", false)
+	if err != nil {
+		return nil, err
+	}
+	return &messenger.Message{
+		Title:   "图床上传成功",
+		Content: fmt.Sprintf("直链：\n%s\n\nMarkdown：\n![](%s)", saved.URL, saved.URL),
+	}, nil
 }

@@ -3,6 +3,7 @@ package planner
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -766,5 +767,55 @@ func TestFinishRecurringItemAndAdvanceToCurrent(t *testing.T) {
 	}
 	if finished.Status != StatusDone || finished.NextTriggerAt != nil || finished.Paused {
 		t.Fatalf("expected done item with nil trigger, got %+v", finished)
+	}
+}
+
+func TestCommandBusPlanner(t *testing.T) {
+	store := newMemStore()
+	svc := NewService(store, nil, nil)
+	mod := &Module{svc: svc}
+	bus := messenger.NewCommandBus()
+	mod.RegisterCommands(bus)
+
+	ctx := context.Background()
+
+	// Empty /planner returns usage hint.
+	hint, err := bus.Dispatch(ctx, &messenger.IncomingEvent{UserID: 1, Command: "planner"})
+	if err != nil || hint == nil || !strings.Contains(hint.Content, "/planner") {
+		t.Fatalf("expected usage hint, got %+v err=%v", hint, err)
+	}
+
+	// Multiline /planner sets title on line 1 and note on remaining lines.
+	reply, err := bus.Dispatch(ctx, &messenger.IncomingEvent{
+		UserID:  1,
+		Command: "planner",
+		Args:    "买牛奶\n脱脂 1L\n顺便买面包",
+	})
+	if err != nil || reply == nil || !strings.Contains(reply.Content, "买牛奶") || !strings.Contains(reply.Content, "脱脂 1L") {
+		t.Fatalf("expected planner reply with title and note, got %+v err=%v", reply, err)
+	}
+
+	// Default text routing creates title-only todo.
+	defReply, err := bus.DispatchWithOptions(ctx, &messenger.IncomingEvent{
+		UserID: 1,
+		Text:   "交周报",
+	}, messenger.DispatchOptions{DefaultTextModule: "planner"})
+	if err != nil || defReply == nil {
+		t.Fatalf("expected default text planner reply, got %+v err=%v", defReply, err)
+	}
+
+	items, err := svc.ListItems(ctx, 1)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected 2 planner items, got %+v err=%v", items, err)
+	}
+	byTitle := map[string]ItemView{}
+	for _, it := range items {
+		byTitle[it.Title] = it
+	}
+	if byTitle["买牛奶"].Note != "脱脂 1L\n顺便买面包" || byTitle["买牛奶"].TargetAt != nil {
+		t.Fatalf("unexpected multiline planner item: %+v", byTitle["买牛奶"])
+	}
+	if byTitle["交周报"].Note != "" || byTitle["交周报"].TargetAt != nil {
+		t.Fatalf("unexpected default planner item: %+v", byTitle["交周报"])
 	}
 }

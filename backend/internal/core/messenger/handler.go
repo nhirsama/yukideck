@@ -40,6 +40,9 @@ func (h *Handler) RegisterProtectedRoutes(r chi.Router) {
 	r.Post("/push-endpoints", httpx.Handle(h.logger, h.createPushEndpoint))
 	r.Put("/push-endpoints/{id}", httpx.Handle(h.logger, h.updatePushEndpoint))
 	r.Delete("/push-endpoints/{id}", httpx.Handle(h.logger, h.deletePushEndpoint))
+
+	r.Get("/inbound-settings", httpx.Handle(h.logger, h.getInboundSettings))
+	r.Put("/inbound-settings", httpx.Handle(h.logger, h.updateInboundSettings))
 }
 
 // RegisterPushRoutes mounts the custom push endpoints at /api/v1/messenger/push/{user_id}/{endpoint}.
@@ -216,6 +219,36 @@ func (h *Handler) deletePushEndpoint(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
+	return nil
+}
+
+func (h *Handler) getInboundSettings(w http.ResponseWriter, r *http.Request) error {
+	userID, ok := auth.UserID(r.Context())
+	if !ok {
+		return httpx.Unauthorized("未登录")
+	}
+	res, err := h.svc.GetInboundSettings(r.Context(), userID)
+	if err != nil {
+		return err
+	}
+	httpx.JSON(w, http.StatusOK, res)
+	return nil
+}
+
+func (h *Handler) updateInboundSettings(w http.ResponseWriter, r *http.Request) error {
+	userID, ok := auth.UserID(r.Context())
+	if !ok {
+		return httpx.Unauthorized("未登录")
+	}
+	var in UpdateInboundSettingsInput
+	if err := httpx.DecodeJSON(w, r, h.maxBodyBytes, &in); err != nil {
+		return err
+	}
+	res, err := h.svc.UpdateInboundSettings(r.Context(), userID, in)
+	if err != nil {
+		return err
+	}
+	httpx.JSON(w, http.StatusOK, res)
 	return nil
 }
 

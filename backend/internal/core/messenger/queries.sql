@@ -90,3 +90,18 @@ WHERE id = $1;
 -- name: DeletePushEndpoint :exec
 DELETE FROM push_endpoints
 WHERE user_id = $1 AND id = $2;
+
+-- name: GetInboundSettings :one
+SELECT user_id, default_text_module, default_media_module, updated_at
+FROM messenger_inbound_settings
+WHERE user_id = $1;
+
+-- name: UpsertInboundSettings :one
+INSERT INTO messenger_inbound_settings (
+    user_id, default_text_module, default_media_module, updated_at
+) VALUES ($1, $2, $3, NOW())
+ON CONFLICT (user_id) DO UPDATE SET
+    default_text_module = EXCLUDED.default_text_module,
+    default_media_module = EXCLUDED.default_media_module,
+    updated_at = NOW()
+RETURNING user_id, default_text_module, default_media_module, updated_at;

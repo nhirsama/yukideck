@@ -17,6 +17,7 @@ import (
 
 	"yukideck/internal/core/auth"
 	"yukideck/internal/core/httpx"
+	"yukideck/internal/core/messenger"
 )
 
 type memStore struct {
@@ -430,5 +431,45 @@ func TestHTTPAndSSEStreamThroughRequestLogger(t *testing.T) {
 	}
 	if got.Type != "created" || got.Item == nil || got.Item.Content != "hello realtime" {
 		t.Fatalf("unexpected sse payload: %+v", got)
+	}
+}
+
+func TestCommandBusClipboard(t *testing.T) {
+	store := newMemStore()
+	svc := NewService(store, NewHub(), DefaultMaxBytes, nil)
+	mod := &Module{svc: svc}
+	bus := messenger.NewCommandBus()
+	mod.RegisterCommands(bus)
+
+	ctx := context.Background()
+
+	// Empty /clipboard returns usage hint.
+	hint, err := bus.Dispatch(ctx, &messenger.IncomingEvent{UserID: 1, Command: "clipboard"})
+	if err != nil || hint == nil || !strings.Contains(hint.Content, "/clipboard") {
+		t.Fatalf("expected usage hint, got %+v err=%v", hint, err)
+	}
+
+	// Explicit /clipboard creates item.
+	reply, err := bus.Dispatch(ctx, &messenger.IncomingEvent{
+		UserID:  1,
+		Command: "clipboard",
+		Args:    "hello clipboard",
+	})
+	if err != nil || reply == nil || !strings.Contains(reply.Title, "剪切板") {
+		t.Fatalf("expected clipboard reply, got %+v err=%v", reply, err)
+	}
+
+	// Default text routing creates second item.
+	defReply, err := bus.DispatchWithOptions(ctx, &messenger.IncomingEvent{
+		UserID: 1,
+		Text:   "auto saved text",
+	}, messenger.DispatchOptions{DefaultTextModule: "clipboard"})
+	if err != nil || defReply == nil {
+		t.Fatalf("expected default text clipboard reply, got %+v err=%v", defReply, err)
+	}
+
+	list, err := svc.ListItems(ctx, 1, ListQuery{})
+	if err != nil || list.Total != 2 {
+		t.Fatalf("expected 2 clipboard items, got %+v err=%v", list, err)
 	}
 }
