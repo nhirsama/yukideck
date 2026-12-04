@@ -379,7 +379,10 @@ export default function AIUsagePage() {
               }}
               options={[
                 { value: '', label: '全部 Agent' },
-                ...(filters?.agents ?? []).map((a) => ({ value: a, label: a })),
+                ...(filters?.agents ?? []).map((a) => ({
+                  value: a,
+                  label: filters?.agent_labels?.[a] || a,
+                })),
               ]}
               className="w-full"
               ariaLabel="筛选 Agent"
@@ -1084,7 +1087,7 @@ export default function AIUsagePage() {
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
                           <span className="font-mono">{s.session_id.slice(0, 14)}</span>
-                          <span>· {s.agent}</span>
+                          <span>· {s.agent_label || s.agent}</span>
                           {s.device_name && <span>· {s.device_name}</span>}
                           {s.subagent_count > 0 && (
                             <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-600">
@@ -1169,7 +1172,7 @@ export default function AIUsagePage() {
                       </div>
                     </td>
                     <td className="py-3 pr-4 whitespace-nowrap">
-                      <div className="font-medium text-zinc-800">{s.agent}</div>
+                      <div className="font-medium text-zinc-800">{s.agent_label || s.agent}</div>
                       <div className="mt-0.5 text-xs text-zinc-400">{s.device_name}</div>
                     </td>
                     <td className="py-3 pr-4">

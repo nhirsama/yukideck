@@ -80,10 +80,11 @@ type HourOfDayItem struct {
 }
 
 type FilterOptions struct {
-	Agents   []string `json:"agents"`
-	Models   []string `json:"models"`
-	Projects []string `json:"projects"`
-	Devices  []Device `json:"devices"`
+	Agents      []string          `json:"agents"`
+	AgentLabels map[string]string `json:"agent_labels,omitempty"`
+	Models      []string          `json:"models"`
+	Projects    []string          `json:"projects"`
+	Devices     []Device          `json:"devices"`
 }
 
 type SummaryResponse struct {
@@ -145,6 +146,7 @@ type SessionSummary struct {
 	DeviceID         string              `json:"device_id"`
 	DeviceName       string              `json:"device_name"`
 	Agent            string              `json:"agent"`
+	AgentLabel       string              `json:"agent_label,omitempty"`
 	Project          string              `json:"project"`
 	Models           []string            `json:"models"`
 	ModelAliases     map[string][]string `json:"model_aliases,omitempty"`

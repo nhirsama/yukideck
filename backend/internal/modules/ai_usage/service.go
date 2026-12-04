@@ -73,7 +73,7 @@ func (s *Service) Ingest(ctx context.Context, userID int64, req IngestRequest) (
 
 	records := make([]HourlySessionRecord, 0, len(req.Slices))
 	for _, sl := range req.Slices {
-		agent := strings.ToLower(strings.TrimSpace(sl.Agent))
+		agent := NormalizeAgentID(sl.Agent)
 		sessionID := strings.TrimSpace(sl.SessionID)
 		model := strings.TrimSpace(sl.Model)
 		if agent == "" || sessionID == "" || model == "" {
@@ -232,7 +232,7 @@ func (s *Service) loadEnriched(ctx context.Context, userID int64, filter QueryFi
 	modelSet := map[string]struct{}{}
 	projSet := map[string]struct{}{}
 
-	filterAgent := strings.ToLower(strings.TrimSpace(filter.Agent))
+	filterAgent := NormalizeAgentID(filter.Agent)
 	filterModel := strings.TrimSpace(filter.Model)
 	filterDevice := strings.TrimSpace(filter.DeviceID)
 	filterProject := strings.TrimSpace(filter.Project)
@@ -286,11 +286,18 @@ func (s *Service) loadEnriched(ctx context.Context, userID int64, filter QueryFi
 		}
 	}
 
+	agents := sortedKeys(agentSet)
+	agentLabels := make(map[string]string, len(agents))
+	for _, a := range agents {
+		agentLabels[a] = DisplayAgentName(a)
+	}
+
 	opts := FilterOptions{
-		Agents:   sortedKeys(agentSet),
-		Models:   sortedKeys(modelSet),
-		Projects: sortedKeys(projSet),
-		Devices:  visibleDevices,
+		Agents:      agents,
+		AgentLabels: agentLabels,
+		Models:      sortedKeys(modelSet),
+		Projects:    sortedKeys(projSet),
+		Devices:     visibleDevices,
 	}
 	return out, opts, devMap, nil
 }
@@ -349,7 +356,7 @@ func (s *Service) Summary(ctx context.Context, userID int64, filter QueryFilter)
 		rootSess := rootSessionKey(r)
 		sessionKeys[rootSess] = struct{}{}
 
-		byAgent.add(r.Agent, r.Agent, r, item.costUSD, rootSess)
+		byAgent.add(r.Agent, DisplayAgentName(r.Agent), r, item.costUSD, rootSess)
 		byModel.addWithRaw(item.canonicalModel, item.canonicalModel, r, item.costUSD, rootSess, r.Model)
 		byDevice.add(r.DeviceID, item.deviceName, r, item.costUSD, rootSess)
 		projKey := r.Project
@@ -409,7 +416,7 @@ func (s *Service) Trends(ctx context.Context, userID int64, filter QueryFilter, 
 		sKey := "total"
 		switch groupBy {
 		case "agent":
-			sKey = r.Agent
+			sKey = DisplayAgentName(r.Agent)
 		case "model":
 			sKey = item.canonicalModel
 		case "device":
@@ -533,7 +540,7 @@ func (s *Service) Sessions(ctx context.Context, userID int64, filter QueryFilter
 	pageFilter := SessionPageFilter{
 		Start:         filter.Start,
 		End:           filter.End,
-		Agent:         strings.ToLower(strings.TrimSpace(filter.Agent)),
+		Agent:         NormalizeAgentID(filter.Agent),
 		DeviceID:      strings.TrimSpace(filter.DeviceID),
 		Project:       strings.TrimSpace(filter.Project),
 		IncludeHidden: filter.IncludeHidden,
@@ -658,6 +665,7 @@ func (s *Service) Sessions(ctx context.Context, userID int64, filter QueryFilter
 					DeviceID:     r.DeviceID,
 					DeviceName:   devName,
 					Agent:        r.Agent,
+					AgentLabel:   DisplayAgentName(r.Agent),
 					Project:      r.Project,
 					ToolCalls:    map[string]int32{},
 					FirstEventAt: r.FirstEventAt,
@@ -792,6 +800,7 @@ func (s *Service) SessionDetail(ctx context.Context, userID int64, sessionID, de
 		DeviceID:     first.DeviceID,
 		DeviceName:   devName,
 		Agent:        first.Agent,
+		AgentLabel:   DisplayAgentName(first.Agent),
 		Project:      first.Project,
 		ToolCalls:    map[string]int32{},
 		FirstEventAt: first.FirstEventAt,

@@ -1,4 +1,6 @@
 use crate::config::{CollectorConfig, ProjectPrivacy};
+use crate::context_tiers::{context_tier_suffix, strip_collector_param_tags};
+use crate::projects::{strip_worktree_label_suffix, ProjectResolver};
 use crate::tools::ToolSidecar;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -49,6 +51,15 @@ impl IngestSlice {
             self.hour_bucket.to_rfc3339(),
             self.model,
             if self.is_subagent { "1" } else { "0" }
+        )
+    }
+
+    pub fn slot_key(&self) -> (String, String, DateTime<Utc>, bool) {
+        (
+            self.agent.clone(),
+            self.session_id.clone(),
+            self.hour_bucket,
+            self.is_subagent,
         )
     }
 
@@ -120,7 +131,13 @@ pub fn collect_slices(
     let clients = if cfg.agents.is_empty() {
         None
     } else {
-        Some(cfg.agents.clone())
+        Some(
+            cfg.agents
+                .iter()
+                .map(|a| normalize_agent_id(a))
+                .filter(|a| !a.is_empty())
+                .collect(),
+        )
     };
 
     // Use tokscale-core's persistent sharded source-message-cache-v2 + incremental SQLite/JSONL
@@ -148,8 +165,13 @@ pub fn collect_slices(
     }
 
     let sidecar = ToolSidecar::collect_cached(&home, cutoff, &cfg.agents, tool_cache_path);
-    let (slices, stats) =
-        aggregate_messages_with_stats(&messages, cutoff, cfg.project_privacy, &sidecar);
+    let (slices, stats) = aggregate_messages_with_home(
+        &messages,
+        cutoff,
+        cfg.project_privacy,
+        &sidecar,
+        Some(&home),
+    );
 
     let mut slices_by_agent = BTreeMap::new();
     let mut earliest_bucket: Option<DateTime<Utc>> = None;
@@ -214,10 +236,27 @@ pub fn aggregate_messages_with_stats(
     privacy: ProjectPrivacy,
     sidecar: &ToolSidecar,
 ) -> (Vec<IngestSlice>, AggregateStats) {
+    aggregate_messages_with_home(messages, cutoff, privacy, sidecar, dirs::home_dir().as_deref())
+}
+
+pub fn aggregate_messages_with_home(
+    messages: &[UnifiedMessage],
+    cutoff: Option<DateTime<Utc>>,
+    privacy: ProjectPrivacy,
+    sidecar: &ToolSidecar,
+    home_dir: Option<&Path>,
+) -> (Vec<IngestSlice>, AggregateStats) {
     type Key = (String, String, DateTime<Utc>, String, bool);
     let mut map: BTreeMap<Key, IngestSlice> = BTreeMap::new();
     let mut attached_tools = std::collections::HashSet::<(String, String, DateTime<Utc>)>::new();
     let mut stats = AggregateStats::default();
+
+    let project_resolver = ProjectResolver::from_paths(
+        messages
+            .iter()
+            .filter_map(|m| m.workspace_key.as_deref()),
+        home_dir,
+    );
 
     // Build per-(agent, session_id) real-model timelines across all parsed messages (including
     // those slightly before `cutoff`) so Pi's synthetic `tools/summaries` bucket (emitted by
@@ -294,8 +333,23 @@ pub fn aggregate_messages_with_stats(
             }
         }
 
+        let input = msg.tokens.input.max(0);
+        let output = msg.tokens.output.max(0);
+        let cache_read = msg.tokens.cache_read.max(0);
+        // tokscale-core's cache_write INCLUDES cache_write_1h; split without double counting.
+        let cache_write_1h = msg.tokens.cache_write_1h.max(0).min(msg.tokens.cache_write.max(0));
+        let cache_write_5m = msg.tokens.cache_write.max(0).saturating_sub(cache_write_1h);
+        let reasoning = msg.tokens.reasoning.max(0);
+        let turn_context = input
+            .saturating_add(cache_read)
+            .saturating_add(cache_write_5m)
+            .saturating_add(cache_write_1h);
+
         if is_fast_service_tier(msg.service_tier.as_deref()) && !has_speed_tier_suffix(&model) {
             model.push_str(":fast");
+        }
+        if let Some(ctx_suffix) = context_tier_suffix(&model, turn_context) {
+            model.push_str(ctx_suffix);
         }
 
         let (sidecar_sub, sidecar_parent) = sidecar
@@ -323,24 +377,12 @@ pub fn aggregate_messages_with_stats(
                 .map(|a| a.to_ascii_lowercase().contains("subagent"))
                 .unwrap_or(false);
 
-        let project = sanitize_project(
-            msg.workspace_label
-                .as_deref()
-                .or(msg.workspace_key.as_deref()),
-            privacy,
+        let resolved_project = project_resolver.resolve(
+            msg.workspace_key.as_deref(),
+            msg.workspace_label.as_deref(),
         );
+        let project = sanitize_project(resolved_project.as_deref(), privacy);
 
-        let input = msg.tokens.input.max(0);
-        let output = msg.tokens.output.max(0);
-        let cache_read = msg.tokens.cache_read.max(0);
-        // tokscale-core's cache_write INCLUDES cache_write_1h; split without double counting.
-        let cache_write_1h = msg.tokens.cache_write_1h.max(0).min(msg.tokens.cache_write.max(0));
-        let cache_write_5m = msg.tokens.cache_write.max(0).saturating_sub(cache_write_1h);
-        let reasoning = msg.tokens.reasoning.max(0);
-        let turn_context = input
-            .saturating_add(cache_read)
-            .saturating_add(cache_write_5m)
-            .saturating_add(cache_write_1h);
         let reqs = msg.message_count.max(1);
         let reported_cost = if msg.cost_source == CostSource::ProviderReported && msg.cost > 0.0 {
             msg.cost
@@ -421,18 +463,28 @@ pub fn aggregate_messages_with_stats(
     let mut consumed_models =
         std::collections::HashSet::<(String, String, DateTime<Utc>, String)>::new();
     for sl in &mut slices {
-        let mk = (
-            sl.agent.clone(),
-            sl.session_id.clone(),
-            sl.hour_bucket,
-            sl.model.clone(),
-        );
-        if consumed_models.contains(&mk) {
-            continue;
-        }
-        if let Some(tools) =
+        let lookup_model = strip_collector_param_tags(&sl.model);
+        let matched = if let Some(tools) =
             sidecar.lookup_model_tool_calls(&sl.agent, &sl.session_id, sl.hour_bucket, &sl.model)
         {
+            Some((sl.model.clone(), tools))
+        } else if lookup_model != sl.model {
+            sidecar
+                .lookup_model_tool_calls(&sl.agent, &sl.session_id, sl.hour_bucket, lookup_model)
+                .map(|tools| (lookup_model.to_string(), tools))
+        } else {
+            None
+        };
+        if let Some((matched_model, tools)) = matched {
+            let mk = (
+                sl.agent.clone(),
+                sl.session_id.clone(),
+                sl.hour_bucket,
+                matched_model,
+            );
+            if consumed_models.contains(&mk) {
+                continue;
+            }
             for (name, count) in tools {
                 *sl.tool_calls.entry(name.clone()).or_insert(0) += *count;
                 sl.tool_call_count += *count;
@@ -471,31 +523,134 @@ pub fn timestamp_to_utc(raw: i64) -> Option<DateTime<Utc>> {
     }
 }
 
+/// Normalizes strictly format-equivalent agent spellings to canonical storage slugs
+/// without merging distinct product surfaces (e.g. `antigravity`, `antigravity-cli`,
+/// `antigravity-extension`, `kilo` vs `kilocode`, `devin-cli` vs `devin-desktop`).
 pub fn normalize_agent_id(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase().replace('_', "-");
     match lower.as_str() {
-        "antigravity-cli" | "antigravity-extension" => "antigravity".to_string(),
+        "claude-code" => "claude".to_string(),
+        "open-code" => "opencode".to_string(),
+        "pi-agent" => "pi".to_string(),
+        "gemini-cli" => "gemini".to_string(),
+        "qwen-code" | "qwen-cli" => "qwen".to_string(),
+        "roo-code" => "roocode".to_string(),
+        "kilo-code" => "kilocode".to_string(),
+        "kilo-cli" => "kilo".to_string(),
+        "copilot-cli" | "github-copilot-cli" => "copilot".to_string(),
+        "deepseek-harness" => "dsh".to_string(),
+        "cursor-ide" => "cursor".to_string(),
+        "kimi-cli" => "kimi".to_string(),
+        "antigravity-ide-extension" => "antigravity-extension".to_string(),
         _ => lower,
     }
+}
+
+/// Human-readable canonical display name for CLI diagnostics (`doctor`), aligned with the backend.
+pub fn display_agent_name(id: &str) -> &'static str {
+    match id {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "antigravity-cli" => "Antigravity CLI",
+        "antigravity-extension" => "Antigravity IDE Extension",
+        "opencode" => "OpenCode",
+        "pi" => "Pi Agent",
+        "gemini" => "Gemini CLI",
+        "qwen" => "Qwen Code",
+        "cline" => "Cline",
+        "roocode" => "Roo Code",
+        "kilocode" => "Kilo Code",
+        "kilo" => "Kilo CLI",
+        "copilot" => "GitHub Copilot CLI",
+        "github-copilot" => "GitHub Copilot",
+        "dsh" => "DeepSeek Harness",
+        "grok" => "Grok",
+        "cursor" => "Cursor",
+        "kimi" => "Kimi CLI",
+        "devin-cli" => "Devin CLI",
+        "devin-desktop" => "Devin Desktop",
+        "micode" => "MiMo Code",
+        "micode-desktop" => "MiMo Desktop",
+        _ => "",
+    }
+}
+
+/// Groups slices into HTTP batches without splitting any `(agent, session_id, hour_bucket, is_subagent)`
+/// slot across two batches, so `force_overwrite` server cleanup always sees every model in a slot.
+pub fn chunk_slices_by_slot(
+    slices: Vec<IngestSlice>,
+    hashes: Vec<(String, String)>,
+    max_batch_size: usize,
+) -> Vec<(Vec<IngestSlice>, Vec<(String, String)>)> {
+    let limit = max_batch_size.max(1);
+    let mut paired: Vec<(IngestSlice, (String, String))> =
+        slices.into_iter().zip(hashes).collect();
+    paired.sort_by(|(a, _), (b, _)| {
+        a.agent
+            .cmp(&b.agent)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.hour_bucket.cmp(&b.hour_bucket))
+            .then_with(|| a.is_subagent.cmp(&b.is_subagent))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let mut groups: Vec<Vec<(IngestSlice, (String, String))>> = Vec::new();
+    for item in paired {
+        let same_slot = groups
+            .last()
+            .and_then(|g| g.first())
+            .is_some_and(|(first, _)| first.slot_key() == item.0.slot_key());
+        if same_slot {
+            groups.last_mut().unwrap().push(item);
+        } else {
+            groups.push(vec![item]);
+        }
+    }
+
+    let mut batches: Vec<(Vec<IngestSlice>, Vec<(String, String)>)> = Vec::new();
+    let mut cur_slices: Vec<IngestSlice> = Vec::new();
+    let mut cur_hashes: Vec<(String, String)> = Vec::new();
+
+    for group in groups {
+        if !cur_slices.is_empty() && cur_slices.len() + group.len() > limit {
+            batches.push((
+                std::mem::take(&mut cur_slices),
+                std::mem::take(&mut cur_hashes),
+            ));
+        }
+        for (sl, h) in group {
+            cur_slices.push(sl);
+            cur_hashes.push(h);
+        }
+    }
+    if !cur_slices.is_empty() {
+        batches.push((cur_slices, cur_hashes));
+    }
+    batches
 }
 
 pub fn sanitize_project(raw: Option<&str>, privacy: ProjectPrivacy) -> String {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return String::new();
     };
+    let cleaned = strip_worktree_label_suffix(val);
+    if cleaned.is_empty() {
+        return String::new();
+    }
     match privacy {
         ProjectPrivacy::None => String::new(),
         ProjectPrivacy::Name => {
-            let p = Path::new(val);
+            let p = Path::new(&cleaned);
             p.file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or(val)
+                .unwrap_or(&cleaned)
                 .trim()
                 .to_string()
         }
         ProjectPrivacy::Hash => {
             let mut h = Sha256::new();
-            h.update(val.as_bytes());
+            h.update(cleaned.as_bytes());
             let hex = hex::encode(h.finalize());
             format!("proj-{}", &hex[..8])
         }
@@ -877,5 +1032,141 @@ mod tests {
         assert_eq!(s_std.input_tokens, 1000);
         assert_eq!(s_fast.input_tokens, 3000);
         assert_eq!(s_named.input_tokens, 400);
+    }
+
+    #[test]
+    fn test_long_context_tier_splits_and_stacks_with_fast() {
+        let t1 = DateTime::parse_from_rfc3339("2026-11-28T09:10:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = DateTime::parse_from_rfc3339("2026-11-28T09:20:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t3 = DateTime::parse_from_rfc3339("2026-11-28T09:30:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        let short_msg = UnifiedMessage::new(
+            "codex",
+            "gpt-5.4",
+            "openai",
+            "sess-ctx",
+            t1,
+            TokenBreakdown {
+                input: 10_000,
+                output: 500,
+                cache_read: 100_000,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+            },
+            0.0,
+        );
+        let long_msg = UnifiedMessage::new(
+            "codex",
+            "gpt-5.4",
+            "openai",
+            "sess-ctx",
+            t2,
+            TokenBreakdown {
+                input: 10_000,
+                output: 800,
+                cache_read: 270_000,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+            },
+            0.0,
+        );
+        let mut long_fast_msg = UnifiedMessage::new(
+            "codex",
+            "gpt-5.4",
+            "openai",
+            "sess-ctx",
+            t3,
+            TokenBreakdown {
+                input: 20_000,
+                output: 1000,
+                cache_read: 280_000,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+            },
+            0.0,
+        );
+        long_fast_msg.service_tier = Some("priority".into());
+
+        let slices = aggregate_messages(
+            &[short_msg, long_msg, long_fast_msg],
+            None,
+            ProjectPrivacy::Name,
+            &ToolSidecar::default(),
+        );
+        assert_eq!(slices.len(), 3);
+        assert!(slices.iter().any(|s| s.model == "gpt-5.4" && s.request_count == 1));
+        assert!(slices.iter().any(|s| s.model == "gpt-5.4:ctx>272k" && s.request_count == 1));
+        assert!(slices.iter().any(|s| s.model == "gpt-5.4:fast:ctx>272k" && s.request_count == 1));
+    }
+
+    #[test]
+    fn test_agent_id_normalization_preserves_distinct_surfaces() {
+        assert_eq!(normalize_agent_id("antigravity"), "antigravity");
+        assert_eq!(normalize_agent_id("antigravity-cli"), "antigravity-cli");
+        assert_eq!(normalize_agent_id("antigravity_cli"), "antigravity-cli");
+        assert_eq!(normalize_agent_id("antigravity-extension"), "antigravity-extension");
+        assert_eq!(normalize_agent_id("claude_code"), "claude");
+        assert_eq!(normalize_agent_id("pi_agent"), "pi");
+        assert_eq!(normalize_agent_id("deepseek_harness"), "dsh");
+        assert_eq!(normalize_agent_id("kilo-cli"), "kilo");
+        assert_eq!(normalize_agent_id("kilo-code"), "kilocode");
+        assert_eq!(normalize_agent_id("devin-cli"), "devin-cli");
+        assert_eq!(normalize_agent_id("devin-desktop"), "devin-desktop");
+    }
+
+    #[test]
+    fn test_chunk_slices_by_slot_never_splits_same_hour_slot() {
+        let t = DateTime::parse_from_rfc3339("2026-11-28T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk = |sess: &str, model: &str| IngestSlice {
+            agent: "codex".into(),
+            session_id: sess.into(),
+            hour_bucket: t,
+            model: model.into(),
+            is_subagent: false,
+            parent_session_id: String::new(),
+            provider: "openai".into(),
+            project: "yukideck".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            reasoning_tokens: 0,
+            max_context_tokens: 1,
+            reported_cost_usd: 0.0,
+            request_count: 1,
+            tool_call_count: 0,
+            tool_calls: BTreeMap::new(),
+            first_event_at: t,
+            last_event_at: t,
+        };
+        let slices = vec![
+            mk("s1", "gpt-5.4"),
+            mk("s2", "gpt-5.4"),
+            mk("s2", "gpt-5.4:ctx>272k"),
+            mk("s3", "gpt-5.4"),
+        ];
+        let hashes: Vec<_> = slices
+            .iter()
+            .map(|s| (s.slice_key(), s.content_hash()))
+            .collect();
+        let batches = chunk_slices_by_slot(slices, hashes, 2);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].0.len(), 1);
+        assert_eq!(batches[1].0.len(), 2);
+        assert_eq!(batches[1].0[0].session_id, "s2");
+        assert_eq!(batches[1].0[1].session_id, "s2");
+        assert_eq!(batches[2].0.len(), 1);
     }
 }

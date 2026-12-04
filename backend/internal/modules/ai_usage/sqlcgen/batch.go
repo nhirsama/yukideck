@@ -17,6 +17,67 @@ var (
 	ErrBatchAlreadyClosed = errors.New("batch already closed")
 )
 
+const deleteLegacyMergedAntigravityHourlySession = `-- name: DeleteLegacyMergedAntigravityHourlySession :batchexec
+DELETE FROM ai_usage_hourly_sessions
+WHERE user_id = $1
+  AND device_id = $2
+  AND agent = 'antigravity'
+  AND session_id = $3
+  AND hour_bucket = $4
+  AND is_subagent = $5
+`
+
+type DeleteLegacyMergedAntigravityHourlySessionBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type DeleteLegacyMergedAntigravityHourlySessionParams struct {
+	UserID     int64
+	DeviceID   string
+	SessionID  string
+	HourBucket time.Time
+	IsSubagent bool
+}
+
+func (q *Queries) DeleteLegacyMergedAntigravityHourlySession(ctx context.Context, arg []DeleteLegacyMergedAntigravityHourlySessionParams) *DeleteLegacyMergedAntigravityHourlySessionBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.UserID,
+			a.DeviceID,
+			a.SessionID,
+			a.HourBucket,
+			a.IsSubagent,
+		}
+		batch.Queue(deleteLegacyMergedAntigravityHourlySession, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &DeleteLegacyMergedAntigravityHourlySessionBatchResults{br, len(arg), false}
+}
+
+func (b *DeleteLegacyMergedAntigravityHourlySessionBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *DeleteLegacyMergedAntigravityHourlySessionBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
 const deleteOrphanNonSubagentHourlySession = `-- name: DeleteOrphanNonSubagentHourlySession :batchexec
 DELETE FROM ai_usage_hourly_sessions
 WHERE user_id = $1
@@ -77,6 +138,72 @@ func (b *DeleteOrphanNonSubagentHourlySessionBatchResults) Exec(f func(int, erro
 }
 
 func (b *DeleteOrphanNonSubagentHourlySessionBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
+const deleteStaleModelsInHourlySlot = `-- name: DeleteStaleModelsInHourlySlot :batchexec
+DELETE FROM ai_usage_hourly_sessions
+WHERE user_id = $1
+  AND device_id = $2
+  AND agent = $3
+  AND session_id = $4
+  AND hour_bucket = $5
+  AND is_subagent = $6
+  AND NOT (model = ANY($7::text[]))
+`
+
+type DeleteStaleModelsInHourlySlotBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type DeleteStaleModelsInHourlySlotParams struct {
+	UserID     int64
+	DeviceID   string
+	Agent      string
+	SessionID  string
+	HourBucket time.Time
+	IsSubagent bool
+	KeepModels []string
+}
+
+func (q *Queries) DeleteStaleModelsInHourlySlot(ctx context.Context, arg []DeleteStaleModelsInHourlySlotParams) *DeleteStaleModelsInHourlySlotBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.UserID,
+			a.DeviceID,
+			a.Agent,
+			a.SessionID,
+			a.HourBucket,
+			a.IsSubagent,
+			a.KeepModels,
+		}
+		batch.Queue(deleteStaleModelsInHourlySlot, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &DeleteStaleModelsInHourlySlotBatchResults{br, len(arg), false}
+}
+
+func (b *DeleteStaleModelsInHourlySlotBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *DeleteStaleModelsInHourlySlotBatchResults) Close() error {
 	b.closed = true
 	return b.br.Close()
 }

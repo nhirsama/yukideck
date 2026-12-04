@@ -34,10 +34,10 @@
 ### 1. `ai_usage_hourly_sessions`（核心事实表）
 - **归属与维度**：
   - `user_id`（`REFERENCES users(id) ON DELETE CASCADE`）
-  - `device_id`、`agent`（`claude` / `codex` / `antigravity` / `pi` 等）、`session_id`（会话 UUID）、`hour_bucket`（UTC 整点 `TIMESTAMPTZ`）
-  - `model`（原始模型名，原样落库不做有损改写）
+  - `device_id`、`agent`（精确保留各端形态的规范小写 slug，如 `claude` / `codex` / `antigravity` / `antigravity-cli` / `antigravity-extension` / `pi` / `opencode` 等，展示层由 `agent_catalog.go` 统一映射为规范名称如 `Claude Code` / `Codex` / `Antigravity CLI` / `Antigravity IDE Extension` / `Pi Agent`）、`session_id`（会话 UUID）、`hour_bucket`（UTC 整点 `TIMESTAMPTZ`）
+  - `model`（原始模型名，原样落库不做有损改写；命中高速档位或长上下文阶梯阈值时附加标准参数后缀如 `:fast`、`:ctx>272k`，展示时自动合并回基础模型名）
   - `provider`（如 `anthropic` / `openai` / `google` / `openrouter`）
-  - `project`（可选：脱敏后的仓库名或目录名）
+  - `project`（可选：由探针通过 Git 根路径 / linked worktree / `.worktrees` / `.claude/worktrees` / `<repo>-worktrees` 归并后的主仓库名或哈希）
   - `is_subagent`（`BOOLEAN`，区分主会话与子代理消耗）
   - `parent_session_id`（`TEXT`，可选：子代理归属的主会话 UUID，便于将子代理消耗关联回主会话详情）
 - **Token、上下文水位与参考费用**：
@@ -68,7 +68,7 @@
 - 事实表保留原始 `model`，别名规则调整后历史聚合与计费实时生效。
 
 ### 4. `ai_usage_model_prices`（用户自定义模型单价表）
-- 模块内置主流标准模型默认单价表（每百万 Token 的 `input` / `output` / `cache_read` / `cache_write` / `cache_write_1h` 价格）；
+- 模块内置主流标准模型版本化单价表（每百万 Token 的 `input` / `output` / `cache_read` / `cache_write` / `cache_write_1h` 价格），支持**长上下文阶梯费率（`ContextRates`）**、高速档位倍率（`:fast` / `:ultrafast`）与峰谷倍率正交叠乘；
 - 本表仅存用户的自定义覆盖项 `(user_id, model_pattern)`；
 - 查价链路：`raw_model` → 经别名解析得 `canonical_model` → 优先匹配用户自定义单价 → 匹配内置单价 → 兜底 `reported_cost_usd`；调整单价或别名后历史看板实时重算。
 
@@ -105,7 +105,7 @@
 
 1. **核心解析引擎复用 `tokscale-core`**：
    - 依赖 `tokscale-core`（锁定上游 git commit）将各家异构日志统一解析为逐条 `UnifiedMessage`。
-   - `collector/` 将 `UnifiedMessage` 按 `(hour_bucket, session_id, model, is_subagent)` 归并，计算该切片的 `max_context_tokens`，填充 `parent_session_id`、`cache_write_1h_tokens`（可区分时），并附上 `device_id`、`device_name`、`os`、`arch`、`collector_version` 与脱敏 `project`。
+   - `collector/` 通过 `projects.rs` 将子目录与各类 Git Worktree 路径归并为主仓库根路径，通过 `context_tiers.rs` 对跨长上下文阈值的单轮消息附加标准 `:ctx>...` 后缀，再按 `(hour_bucket, session_id, model, is_subagent)` 归并切片（且分批上传时不将同一小时槽位拆跨两个批次），填充 `max_context_tokens`、`parent_session_id`、`cache_write_1h_tokens` 等元信息。
 2. **`tool_calls` 增强策略**：
    - 协议层 `tool_calls` 为可选字段（默认 `{}`）；
    - 对 JSONL 结构稳定的 Agent（如 Claude Code / Codex / `pi`）在 `collector/` 中附加一层极轻量的工具名计数提取（仅统计工具名和次数，不解析参数），其余格式由 `tokscale-core` 兜底。

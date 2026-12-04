@@ -26,8 +26,9 @@ const (
 )
 
 var (
-	reTagSuffix  = regexp.MustCompile(`:(?:free|beta|extended|thinking|exacto|floor|nitro)$`)
-	reDateSuffix = regexp.MustCompile(`(?:[-@](?:20\d{6}|20\d{2}-\d{2}-\d{2})|-v\d+:\d+)$`)
+	reTagSuffix     = regexp.MustCompile(`:(?:free|beta|extended|thinking|exacto|floor|nitro)$`)
+	reContextSuffix = regexp.MustCompile(`:(ctx>\d+[km])$`)
+	reDateSuffix    = regexp.MustCompile(`(?:[-@](?:20\d{6}|20\d{2}-\d{2}-\d{2})|-v\d+:\d+)$`)
 
 	dotChannelPrefixes = []string{
 		"us.anthropic.",
@@ -347,19 +348,27 @@ func compileAliases(userAliases []ModelAlias) compiledAliasSet {
 	return compiledAliasSet{exact: exact, wildcard: wildcard}
 }
 
-// stripDisplaySpeedTag removes explicit colon speed-tier parameter tags (":fast", ":ultrafast")
-// for display grouping so e.g. "gpt-5.4:fast" merges with "gpt-5.4" in the UI while keeping
-// native hyphenated model names (e.g. "grok-4-fast", "gpt-6.1-sol-fast") untouched.
-func stripDisplaySpeedTag(s string) string {
-	for _, suffix := range []string{":ultrafast", ":fast"} {
-		if strings.HasSuffix(s, suffix) {
-			candidate := strings.TrimSuffix(s, suffix)
-			if candidate != "" {
-				return stripModelTagsAndDate(candidate)
+// stripDisplayParamTags removes explicit colon billing-parameter tags (`:fast`, `:ultrafast`,
+// `:ctx>272k`, etc.) for display grouping so e.g. "gpt-5.4:fast:ctx>272k" merges with "gpt-5.4"
+// in the UI while keeping native hyphenated model names (e.g. "grok-4-fast") untouched.
+func stripDisplayParamTags(s string) string {
+	for {
+		before := s
+		if m := reContextSuffix.FindStringSubmatchIndex(s); m != nil && m[0] > 0 {
+			s = stripModelTagsAndDate(s[:m[0]])
+		}
+		for _, suffix := range []string{":ultrafast", ":fast"} {
+			if strings.HasSuffix(s, suffix) {
+				candidate := strings.TrimSuffix(s, suffix)
+				if candidate != "" {
+					s = stripModelTagsAndDate(candidate)
+				}
 			}
 		}
+		if s == before {
+			return s
+		}
 	}
-	return s
 }
 
 func (a compiledAliasSet) resolveDisplay(raw string) string {
@@ -370,7 +379,7 @@ func (a compiledAliasSet) resolveDisplay(raw string) string {
 
 	stripped := stripChannelPrefixes(trimmed)
 	cleaned := stripModelTagsAndDate(stripped)
-	displayBase := stripDisplaySpeedTag(cleaned)
+	displayBase := stripDisplayParamTags(cleaned)
 
 	candidates := make([]string, 0, 4)
 	candidates = appendUniqueLower(candidates, trimmed)
@@ -412,16 +421,14 @@ func applyBuiltinFamilyRules(cleaned string) string {
 	return cleaned
 }
 
-// extractStaticParameterTags detects static parameter suffixes (such as "-fast" / ":fast",
-// "-ultrafast" / ":ultrafast") and returns the stripped base model name plus extracted tags.
+// extractStaticParameterTags detects static parameter suffixes (such as ":ctx>272k",
+// "-fast" / ":fast", "-ultrafast" / ":ultrafast") in any combination and returns the
+// stripped base model name plus all extracted tags.
 // Native models that literally end in "-fast" (e.g. "grok-code-fast") are preserved untouched.
 func extractStaticParameterTags(cleaned string, catalog *compiledCatalog) (base string, tags []string) {
 	base = cleaned
 	if base == "" {
 		return "", nil
-	}
-	if catalog != nil && catalog.isNativeExactBillingModel(base) {
-		return base, nil
 	}
 	staticSuffixes := []struct {
 		suffix string
@@ -432,17 +439,34 @@ func extractStaticParameterTags(cleaned string, catalog *compiledCatalog) (base 
 		{"-fast", TagFast},
 		{":fast", TagFast},
 	}
-	for _, rule := range staticSuffixes {
-		if strings.HasSuffix(base, rule.suffix) {
-			candidate := strings.TrimSuffix(base, rule.suffix)
-			if candidate != "" {
-				// Re-strip trailing date/tag suffixes exposed after removing the speed tag
-				// (e.g. "gpt-5.4-2026-03-05:fast" -> "gpt-5.4").
-				candidate = stripModelTagsAndDate(candidate)
-				base = candidate
-				tags = appendUniqueTag(tags, rule.tag)
-				break
+
+	for {
+		if catalog != nil && catalog.isNativeExactBillingModel(base) {
+			break
+		}
+		matched := false
+		if m := reContextSuffix.FindStringSubmatchIndex(base); m != nil && m[0] > 0 {
+			ctxTag := base[m[2]:m[3]]
+			base = stripModelTagsAndDate(base[:m[0]])
+			tags = appendUniqueTag(tags, ctxTag)
+			matched = true
+			continue
+		}
+		for _, rule := range staticSuffixes {
+			if strings.HasSuffix(base, rule.suffix) {
+				candidate := strings.TrimSuffix(base, rule.suffix)
+				if candidate != "" {
+					// Re-strip trailing date/tag suffixes exposed after removing the speed tag
+					// (e.g. "gpt-5.4-2026-03-05:fast" -> "gpt-5.4").
+					base = stripModelTagsAndDate(candidate)
+					tags = appendUniqueTag(tags, rule.tag)
+					matched = true
+					break
+				}
 			}
+		}
+		if !matched {
+			break
 		}
 	}
 	return base, tags

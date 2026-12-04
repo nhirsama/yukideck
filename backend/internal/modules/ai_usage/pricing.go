@@ -23,6 +23,7 @@ type litellmPriceEntry struct {
 type compiledPriceVersion struct {
 	effectiveFromUnix int64
 	base              RateCard
+	contextRates      map[string]RateCard
 	tagMultipliers    map[string]float64
 }
 
@@ -123,6 +124,16 @@ func compileCatalog(specs []BillingModelPricing, timeTaggers map[string]TimeTagg
 		}
 		versions := make([]compiledPriceVersion, 0, len(spec.Versions))
 		for _, v := range spec.Versions {
+			var ctxRates map[string]RateCard
+			if len(v.ContextRates) > 0 {
+				ctxRates = make(map[string]RateCard, len(v.ContextRates))
+				for ck, cr := range v.ContextRates {
+					nck := strings.ToLower(strings.TrimSpace(ck))
+					if nck != "" {
+						ctxRates[nck] = cr
+					}
+				}
+			}
 			var mults map[string]float64
 			if len(v.TagMultipliers) > 0 {
 				mults = make(map[string]float64, len(v.TagMultipliers))
@@ -136,6 +147,7 @@ func compileCatalog(specs []BillingModelPricing, timeTaggers map[string]TimeTagg
 			versions = append(versions, compiledPriceVersion{
 				effectiveFromUnix: parseEffectiveFrom(v.EffectiveFrom),
 				base:              v.Base,
+				contextRates:      ctxRates,
 				tagMultipliers:    mults,
 			})
 		}
@@ -509,8 +521,17 @@ func (b *PriceBook) resolveRateCard(route cachedModelRoute, at time.Time) (RateC
 	if !ok {
 		return RateCard{}, false
 	}
+	base := ver.base
+	if len(ver.contextRates) > 0 {
+		for _, tg := range route.staticTags {
+			if override, exists := ver.contextRates[tg]; exists {
+				base = override
+				break
+			}
+		}
+	}
 	if len(ver.tagMultipliers) == 0 {
-		return ver.base, true
+		return base, true
 	}
 	mul := 1.0
 	for _, tg := range route.staticTags {
@@ -525,7 +546,7 @@ func (b *PriceBook) resolveRateCard(route cachedModelRoute, at time.Time) (RateC
 			}
 		}
 	}
-	return scaleRateCard(ver.base, mul), true
+	return scaleRateCard(base, mul), true
 }
 
 // ComputeSliceCost calculates equivalent USD cost and cache savings for one hourly slice.

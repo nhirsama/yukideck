@@ -196,6 +196,24 @@ func (s *PGStore) UpsertHourlySessions(ctx context.Context, userID int64, rows [
 	qtx := s.q.WithTx(tx)
 	params := make([]sqlcgen.UpsertHourlySessionParams, 0, len(rows))
 	orphanDeletes := make([]sqlcgen.DeleteOrphanNonSubagentHourlySessionParams, 0)
+	type legacyAgKey struct {
+		deviceID   string
+		sessionID  string
+		hourBucket time.Time
+		isSubagent bool
+	}
+	seenLegacyAg := map[legacyAgKey]struct{}{}
+	legacyAgDeletes := make([]sqlcgen.DeleteLegacyMergedAntigravityHourlySessionParams, 0)
+
+	type slotKey struct {
+		deviceID   string
+		agent      string
+		sessionID  string
+		hourBucket time.Time
+		isSubagent bool
+	}
+	slotModels := map[slotKey]map[string]struct{}{}
+
 	for _, r := range rows {
 		tc := r.ToolCalls
 		if tc == nil {
@@ -205,12 +223,13 @@ func (s *PGStore) UpsertHourlySessions(ctx context.Context, userID int64, rows [
 		if err != nil {
 			return fmt.Errorf("marshal tool_calls: %w", err)
 		}
+		bucket := r.HourBucket.UTC()
 		params = append(params, sqlcgen.UpsertHourlySessionParams{
 			UserID:             userID,
 			DeviceID:           r.DeviceID,
 			Agent:              r.Agent,
 			SessionID:          r.SessionID,
-			HourBucket:         r.HourBucket.UTC(),
+			HourBucket:         bucket,
 			Model:              r.Model,
 			IsSubagent:         r.IsSubagent,
 			ParentSessionID:    r.ParentSessionID,
@@ -237,9 +256,40 @@ func (s *PGStore) UpsertHourlySessions(ctx context.Context, userID int64, rows [
 				DeviceID:   r.DeviceID,
 				Agent:      r.Agent,
 				SessionID:  r.SessionID,
-				HourBucket: r.HourBucket.UTC(),
+				HourBucket: bucket,
 				Model:      r.Model,
 			})
+		}
+		if IsLegacyMergedAntigravitySurface(r.Agent) {
+			lk := legacyAgKey{
+				deviceID:   r.DeviceID,
+				sessionID:  r.SessionID,
+				hourBucket: bucket,
+				isSubagent: r.IsSubagent,
+			}
+			if _, ok := seenLegacyAg[lk]; !ok {
+				seenLegacyAg[lk] = struct{}{}
+				legacyAgDeletes = append(legacyAgDeletes, sqlcgen.DeleteLegacyMergedAntigravityHourlySessionParams{
+					UserID:     userID,
+					DeviceID:   r.DeviceID,
+					SessionID:  r.SessionID,
+					HourBucket: bucket,
+					IsSubagent: r.IsSubagent,
+				})
+			}
+		}
+		if forceOverwrite {
+			sk := slotKey{
+				deviceID:   r.DeviceID,
+				agent:      r.Agent,
+				sessionID:  r.SessionID,
+				hourBucket: bucket,
+				isSubagent: r.IsSubagent,
+			}
+			if slotModels[sk] == nil {
+				slotModels[sk] = map[string]struct{}{}
+			}
+			slotModels[sk][r.Model] = struct{}{}
 		}
 	}
 
@@ -263,6 +313,46 @@ func (s *PGStore) UpsertHourlySessions(ctx context.Context, userID int64, rows [
 		})
 		if delErr != nil {
 			return fmt.Errorf("delete orphan non-subagent hourly session: %w", delErr)
+		}
+	}
+	if len(legacyAgDeletes) > 0 {
+		var delErr error
+		abr := qtx.DeleteLegacyMergedAntigravityHourlySession(ctx, legacyAgDeletes)
+		abr.Exec(func(_ int, err error) {
+			if err != nil && delErr == nil {
+				delErr = err
+			}
+		})
+		if delErr != nil {
+			return fmt.Errorf("delete legacy merged antigravity hourly session: %w", delErr)
+		}
+	}
+	if len(slotModels) > 0 {
+		staleDeletes := make([]sqlcgen.DeleteStaleModelsInHourlySlotParams, 0, len(slotModels))
+		for sk, mods := range slotModels {
+			keep := make([]string, 0, len(mods))
+			for m := range mods {
+				keep = append(keep, m)
+			}
+			staleDeletes = append(staleDeletes, sqlcgen.DeleteStaleModelsInHourlySlotParams{
+				UserID:     userID,
+				DeviceID:   sk.deviceID,
+				Agent:      sk.agent,
+				SessionID:  sk.sessionID,
+				HourBucket: sk.hourBucket,
+				IsSubagent: sk.isSubagent,
+				KeepModels: keep,
+			})
+		}
+		var delErr error
+		sbr := qtx.DeleteStaleModelsInHourlySlot(ctx, staleDeletes)
+		sbr.Exec(func(_ int, err error) {
+			if err != nil && delErr == nil {
+				delErr = err
+			}
+		})
+		if delErr != nil {
+			return fmt.Errorf("delete stale models in hourly slot: %w", delErr)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -1,10 +1,14 @@
 mod aggregate;
 mod client;
 mod config;
+mod context_tiers;
+mod projects;
 mod state;
 mod tools;
 
-use crate::aggregate::{collect_slices, normalize_agent_id};
+use crate::aggregate::{
+    chunk_slices_by_slot, collect_slices, display_agent_name, normalize_agent_id,
+};
 use crate::client::YukiDeckClient;
 use crate::config::{detect_hostname, CollectorConfig, ProjectPrivacy};
 use crate::state::{acquire_sync_lock, CollectorState};
@@ -218,7 +222,12 @@ fn main() -> Result<()> {
                 for (agent, count) in &summary.client_counts {
                     let norm = normalize_agent_id(agent);
                     let sc = summary.slices_by_agent.get(&norm).copied().unwrap_or(0);
-                    if norm != *agent {
+                    let label = display_agent_name(&norm);
+                    if !label.is_empty() {
+                        println!(
+                            "  - {label} ({norm}): {count} raw messages -> {sc} slices"
+                        );
+                    } else if norm != *agent {
                         println!("  - {agent} (stored as {norm}): {count} raw messages -> {sc} slices");
                     } else {
                         println!("  - {agent}: {count} raw messages -> {sc} slices");
@@ -260,13 +269,31 @@ fn main() -> Result<()> {
             let scan_ms = scan_start.elapsed().as_millis();
             let total_slices = summary.slices.len();
 
+            let force_overwrite = force || all;
+            let dirty_slots: std::collections::HashSet<_> = if force_overwrite {
+                summary
+                    .slices
+                    .iter()
+                    .filter(|sl| {
+                        force || st.slice_hashes.get(&sl.slice_key()) != Some(&sl.content_hash())
+                    })
+                    .map(|sl| sl.slot_key())
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+
             let mut to_upload = Vec::new();
             let mut next_hashes = Vec::new();
             let mut skipped_unchanged = 0usize;
             for sl in summary.slices {
                 let key = sl.slice_key();
                 let hash = sl.content_hash();
-                if !force && st.slice_hashes.get(&key) == Some(&hash) {
+                let changed = force || st.slice_hashes.get(&key) != Some(&hash);
+                // When sending `force_overwrite=true`, send the entire hour slot together so the
+                // server can safely purge stale model splits in that slot without deleting siblings.
+                let include_for_slot = force_overwrite && dirty_slots.contains(&sl.slot_key());
+                if !changed && !include_for_slot {
                     skipped_unchanged += 1;
                     continue;
                 }
@@ -308,16 +335,13 @@ fn main() -> Result<()> {
             let mut total_accepted = 0usize;
             let batch_size = cfg.batch_size.clamp(1, 500);
 
-            for (chunk, hashes_chunk) in to_upload
-                .chunks(batch_size)
-                .zip(next_hashes.chunks(batch_size))
-            {
-                let resp = cli.send_batch(chunk.to_vec(), force || all)?;
+            for (chunk, hashes_chunk) in chunk_slices_by_slot(to_upload, next_hashes, batch_size) {
+                let resp = cli.send_batch(chunk, force_overwrite)?;
                 total_accepted += resp.accepted;
 
                 // Commit-after-2xx: only advance local state after server acknowledges this batch.
                 for (k, h) in hashes_chunk {
-                    st.slice_hashes.insert(k.clone(), h.clone());
+                    st.slice_hashes.insert(k, h);
                 }
                 st.prune_old_hashes(20_000);
                 st.last_synced_at = Some(Utc::now());

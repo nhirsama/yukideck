@@ -9,14 +9,18 @@ type RateCard struct {
 	CacheWrite1hPerM float64
 }
 
-// PriceVersion defines the base unit prices and tag multipliers taking effect at EffectiveFrom.
+// PriceVersion defines the base unit prices, optional long-context tier rate cards,
+// and tag multipliers taking effect at EffectiveFrom.
 //   - EffectiveFrom: "" means the initial baseline price covering all earlier timestamps.
-//     Otherwise accepts RFC3339 (e.g. "2026-03-01T00:00:00+08:00") or UTC date ("2026-03-01").
+//     Otherwise accepts RFC3339 (e.g. "2026-03-01T00:00:00+08:00") or UTC date ("2006-03-01").
+//   - ContextRates: optional context-tier tag -> full RateCard override (e.g. "ctx>272k"),
+//     supporting asymmetric input/output long-context pricing before TagMultipliers apply.
 //   - TagMultipliers: plain tag -> multiplier map (e.g. {"peak": 2, "fast": 2}).
 //     Missing tags default to 1.0; multiple matched tags multiply together.
 type PriceVersion struct {
 	EffectiveFrom  string
 	Base           RateCard
+	ContextRates   map[string]RateCard
 	TagMultipliers map[string]float64
 }
 
@@ -34,6 +38,31 @@ func baseOnly(billingModel string, matchPrefix bool, base RateCard) BillingModel
 		BillingModel: billingModel,
 		MatchPrefix:  matchPrefix,
 		Versions:     []PriceVersion{{Base: base}},
+	}
+}
+
+func longCtxRate(base RateCard, inputMul, outputMul float64) RateCard {
+	return RateCard{
+		InputPerM:        round6(base.InputPerM * inputMul),
+		OutputPerM:       round6(base.OutputPerM * outputMul),
+		CacheReadPerM:    round6(base.CacheReadPerM * inputMul),
+		CacheWritePerM:   round6(base.CacheWritePerM * inputMul),
+		CacheWrite1hPerM: round6(base.CacheWrite1hPerM * inputMul),
+	}
+}
+
+func ctxMap(tag string, rc RateCard) map[string]RateCard {
+	return map[string]RateCard{tag: rc}
+}
+
+func tieredBaseOnly(billingModel string, matchPrefix bool, base RateCard, ctxTag string, inMul, outMul float64) BillingModelPricing {
+	return BillingModelPricing{
+		BillingModel: billingModel,
+		MatchPrefix:  matchPrefix,
+		Versions: []PriceVersion{{
+			Base:         base,
+			ContextRates: ctxMap(ctxTag, longCtxRate(base, inMul, outMul)),
+		}},
 	}
 }
 
@@ -63,7 +92,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 		},
 	},
 	baseOnly("claude-haiku-4.5", false, RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.1, CacheWritePerM: 1.25, CacheWrite1hPerM: 2}),
-	baseOnly("claude-haiku-5.5", false, RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.2}),
+	tieredBaseOnly("claude-haiku-5.5", false, RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.2}, "ctx>100k", 5, 5),
 	baseOnly("claude-instant-1", false, RateCard{InputPerM: 1.63, OutputPerM: 5.51}),
 	baseOnly("claude-instant-1.2", false, RateCard{InputPerM: 0.163, OutputPerM: 0.551}),
 	baseOnly("claude-mythos-5", false, RateCard{InputPerM: 10, OutputPerM: 50, CacheReadPerM: 1, CacheWritePerM: 12.5, CacheWrite1hPerM: 20}),
@@ -113,7 +142,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 		},
 	},
 	baseOnly("claude-sonnet-latest", false, RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 4}),
-	baseOnly("claude-haiku-latest", false, RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.2}),
+	tieredBaseOnly("claude-haiku-latest", false, RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.2}, "ctx>100k", 5, 5),
 	baseOnly("claude-sonnet-4.7", false, RateCard{InputPerM: 3, OutputPerM: 15, CacheReadPerM: 0.3, CacheWritePerM: 3.75, CacheWrite1hPerM: 6}),
 
 	// OpenAI GPT / Codex / o-series
@@ -227,7 +256,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 		BillingModel: "gpt-5.4",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2.5, OutputPerM: 15, CacheReadPerM: 0.25}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 2.5, OutputPerM: 15, CacheReadPerM: 0.25}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2.5, OutputPerM: 15, CacheReadPerM: 0.25}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
@@ -238,12 +267,12 @@ var builtinBillingCatalog = []BillingModelPricing{
 		},
 	},
 	baseOnly("gpt-5.4-nano", true, RateCard{InputPerM: 0.2, OutputPerM: 1.25, CacheReadPerM: 0.02}),
-	baseOnly("gpt-5.4-pro", true, RateCard{InputPerM: 30, OutputPerM: 180, CacheReadPerM: 3}),
+	tieredBaseOnly("gpt-5.4-pro", true, RateCard{InputPerM: 30, OutputPerM: 180, CacheReadPerM: 3}, "ctx>272k", 2, 1.5),
 	{
 		BillingModel: "gpt-5.5",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5}, TagMultipliers: map[string]float64{"fast": 2.5}},
+			{Base: RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2.5}},
 		},
 	},
 	baseOnly("gpt-5.5-cyber", true, RateCard{InputPerM: 12.5, OutputPerM: 75, CacheReadPerM: 1.25}),
@@ -252,8 +281,8 @@ var builtinBillingCatalog = []BillingModelPricing{
 		BillingModel: "gpt-5.6",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5, CacheWritePerM: 6.25}, TagMultipliers: map[string]float64{"fast": 2}},
-			{EffectiveFrom: "2026-08-22T09:39:36+08:00", Base: RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5, CacheWrite1hPerM: 10}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5, CacheWritePerM: 6.25}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5, CacheWritePerM: 6.25}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
+			{EffectiveFrom: "2026-08-22T09:39:36+08:00", Base: RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5, CacheWrite1hPerM: 10}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5, CacheWrite1hPerM: 10}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	baseOnly("gpt-5.6-cyber", true, RateCard{InputPerM: 12.5, OutputPerM: 75, CacheReadPerM: 1.25, CacheWritePerM: 15.625, CacheWrite1hPerM: 31.25}),
@@ -261,29 +290,29 @@ var builtinBillingCatalog = []BillingModelPricing{
 		BillingModel: "gpt-5.6-luna",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 0.2, OutputPerM: 1.2, CacheReadPerM: 0.02, CacheWritePerM: 0.25, CacheWrite1hPerM: 0.5}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 0.2, OutputPerM: 1.2, CacheReadPerM: 0.02, CacheWritePerM: 0.25, CacheWrite1hPerM: 0.5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 0.2, OutputPerM: 1.2, CacheReadPerM: 0.02, CacheWritePerM: 0.25, CacheWrite1hPerM: 0.5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-5.6-sol",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5, CacheWritePerM: 6.25}, TagMultipliers: map[string]float64{"fast": 2}},
-			{EffectiveFrom: "2026-08-22T09:39:36+08:00", Base: RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5, CacheWrite1hPerM: 10}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5, CacheWritePerM: 6.25}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 5, OutputPerM: 30, CacheReadPerM: 0.5, CacheWritePerM: 6.25}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
+			{EffectiveFrom: "2026-08-22T09:39:36+08:00", Base: RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5, CacheWrite1hPerM: 10}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5, CacheWrite1hPerM: 10}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-5.6-terra",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-6-astra",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 10, OutputPerM: 50, CacheReadPerM: 1, CacheWritePerM: 12.5, CacheWrite1hPerM: 25}, TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
+			{Base: RateCard{InputPerM: 10, OutputPerM: 50, CacheReadPerM: 1, CacheWritePerM: 12.5, CacheWrite1hPerM: 25}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 10, OutputPerM: 50, CacheReadPerM: 1, CacheWritePerM: 12.5, CacheWrite1hPerM: 25}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
 		},
 	},
 	baseOnly("gpt-6-cyber", true, RateCard{InputPerM: 20, OutputPerM: 100, CacheReadPerM: 2, CacheWritePerM: 25, CacheWrite1hPerM: 50}),
@@ -291,7 +320,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 		BillingModel: "gpt-6-luna",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.25}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.25}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.25}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
@@ -306,37 +335,37 @@ var builtinBillingCatalog = []BillingModelPricing{
 		BillingModel: "gpt-6-sol",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.2, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.2, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.2, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-6.1-sol",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
+			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
 		},
 	},
 	{
 		BillingModel: "gpt-6.1-terra",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.05, CacheWritePerM: 1.25, CacheWrite1hPerM: 2.5}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.05, CacheWritePerM: 1.25, CacheWrite1hPerM: 2.5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.05, CacheWritePerM: 1.25, CacheWrite1hPerM: 2.5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-6.2-astra",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 3}},
-			{EffectiveFrom: "2027-03-01", Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
+			{Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 3}},
+			{EffectiveFrom: "2027-03-01", Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
 		},
 	},
 	{
 		BillingModel: "gpt-6.2-sol",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 3}},
-			{EffectiveFrom: "2027-03-01", Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
+			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 3}},
+			{EffectiveFrom: "2027-03-01", Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
 		},
 	},
 	baseOnly("gpt-daybreak-blue", true, RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5}),
@@ -372,25 +401,25 @@ var builtinBillingCatalog = []BillingModelPricing{
 	{
 		BillingModel: "gpt-astra-latest",
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-sol-latest",
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-terra-latest",
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.05, CacheWritePerM: 1.25, CacheWrite1hPerM: 2.5}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.05, CacheWritePerM: 1.25, CacheWrite1hPerM: 2.5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 1, OutputPerM: 5, CacheReadPerM: 0.05, CacheWritePerM: 1.25, CacheWrite1hPerM: 2.5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	{
 		BillingModel: "gpt-luna-latest",
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.25}, TagMultipliers: map[string]float64{"fast": 2}},
+			{Base: RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.25}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.01, CacheWritePerM: 0.125, CacheWrite1hPerM: 0.25}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
 		},
 	},
 	baseOnly("gpt-5.5-mini", true, RateCard{InputPerM: 0.9, OutputPerM: 5.5, CacheReadPerM: 0.09}),
@@ -405,9 +434,9 @@ var builtinBillingCatalog = []BillingModelPricing{
 			{EffectiveFrom: "2025-02-01T13:12:05+08:00", Base: RateCard{InputPerM: 0.5, OutputPerM: 1.5}},
 		},
 	},
-	baseOnly("gemini-1.5-flash", true, RateCard{InputPerM: 0.075, OutputPerM: 0.3}),
-	baseOnly("gemini-1.5-flash-8b", true, RateCard{InputPerM: 0.0375, OutputPerM: 0.15}),
-	baseOnly("gemini-1.5-pro", true, RateCard{InputPerM: 1.25, OutputPerM: 5}),
+	tieredBaseOnly("gemini-1.5-flash", true, RateCard{InputPerM: 0.075, OutputPerM: 0.3}, "ctx>128k", 2, 2),
+	tieredBaseOnly("gemini-1.5-flash-8b", true, RateCard{InputPerM: 0.0375, OutputPerM: 0.15}, "ctx>128k", 2, 2),
+	tieredBaseOnly("gemini-1.5-pro", true, RateCard{InputPerM: 1.25, OutputPerM: 5}, "ctx>128k", 2, 2),
 	{
 		BillingModel: "gemini-2.0-flash",
 		MatchPrefix:  true,
@@ -419,12 +448,12 @@ var builtinBillingCatalog = []BillingModelPricing{
 	baseOnly("gemini-2.0-flash-lite", true, RateCard{InputPerM: 0.075, OutputPerM: 0.3}),
 	baseOnly("gemini-2.5-flash", true, RateCard{InputPerM: 0.3, OutputPerM: 2.5, CacheReadPerM: 0.075}),
 	baseOnly("gemini-2.5-flash-lite", true, RateCard{InputPerM: 0.1, OutputPerM: 0.4, CacheReadPerM: 0.025}),
-	baseOnly("gemini-2.5-pro", true, RateCard{InputPerM: 1.25, OutputPerM: 10, CacheReadPerM: 0.31}),
+	tieredBaseOnly("gemini-2.5-pro", true, RateCard{InputPerM: 1.25, OutputPerM: 10, CacheReadPerM: 0.31}, "ctx>200k", 2, 1.5),
 	baseOnly("gemini-3-flash", true, RateCard{InputPerM: 0.5, OutputPerM: 3, CacheReadPerM: 0.05}),
-	baseOnly("gemini-3-pro", true, RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2}),
+	tieredBaseOnly("gemini-3-pro", true, RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2}, "ctx>200k", 2, 1.5),
 	baseOnly("gemini-3.1-flash-lite", true, RateCard{InputPerM: 0.25, OutputPerM: 1.5, CacheReadPerM: 0.025}),
 	baseOnly("gemini-3.1-flash-live", true, RateCard{InputPerM: 0.75, OutputPerM: 4.5}),
-	baseOnly("gemini-3.1-pro", true, RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2}),
+	tieredBaseOnly("gemini-3.1-pro", true, RateCard{InputPerM: 2, OutputPerM: 12, CacheReadPerM: 0.2}, "ctx>200k", 2, 1.5),
 	baseOnly("gemini-3.5-flash", true, RateCard{InputPerM: 1.5, OutputPerM: 9, CacheReadPerM: 0.15}),
 	baseOnly("gemini-3.5-flash-lite", true, RateCard{InputPerM: 0.3, OutputPerM: 2.5, CacheReadPerM: 0.03}),
 	baseOnly("gemini-3.5-live-translate", true, RateCard{InputPerM: 3.5, OutputPerM: 21}),
@@ -629,17 +658,29 @@ var builtinBillingCatalog = []BillingModelPricing{
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
 			{Base: RateCard{InputPerM: 0.276, OutputPerM: 1.651, CacheReadPerM: 0.028}},
-			{EffectiveFrom: "2026-05-12T05:11:19+08:00", Base: RateCard{InputPerM: 0.5, OutputPerM: 3, CacheReadPerM: 0.05}},
+			{EffectiveFrom: "2026-05-12T05:11:19+08:00", Base: RateCard{InputPerM: 0.5, OutputPerM: 3, CacheReadPerM: 0.05}, ContextRates: ctxMap("ctx>256k", RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.2})},
 		},
 	},
-	baseOnly("qwen3.7-flash", true, RateCard{InputPerM: 0.03, OutputPerM: 0.13, CacheReadPerM: 0.003}),
+	{
+		BillingModel: "qwen3.7-flash",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{
+				Base: RateCard{InputPerM: 0.03, OutputPerM: 0.13, CacheReadPerM: 0.003},
+				ContextRates: map[string]RateCard{
+					"ctx>32k":  {InputPerM: 0.1, OutputPerM: 0.4, CacheReadPerM: 0.01},
+					"ctx>256k": {InputPerM: 0.2, OutputPerM: 0.8, CacheReadPerM: 0.02},
+				},
+			},
+		},
+	},
 	baseOnly("qwen3.7-max", true, RateCard{InputPerM: 2.5, OutputPerM: 7.5, CacheReadPerM: 0.5}),
 	{
 		BillingModel: "qwen3.7-plus",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 0.5, OutputPerM: 3, CacheReadPerM: 0.05}},
-			{EffectiveFrom: "2026-09-28T12:01:19+08:00", Base: RateCard{InputPerM: 0.4, OutputPerM: 1.6, CacheReadPerM: 0.04}},
+			{Base: RateCard{InputPerM: 0.5, OutputPerM: 3, CacheReadPerM: 0.05}, ContextRates: ctxMap("ctx>256k", longCtxRate(RateCard{InputPerM: 0.5, OutputPerM: 3, CacheReadPerM: 0.05}, 3, 3))},
+			{EffectiveFrom: "2026-09-28T12:01:19+08:00", Base: RateCard{InputPerM: 0.4, OutputPerM: 1.6, CacheReadPerM: 0.04}, ContextRates: ctxMap("ctx>256k", longCtxRate(RateCard{InputPerM: 0.4, OutputPerM: 1.6, CacheReadPerM: 0.04}, 3, 3))},
 		},
 	},
 	baseOnly("qwen3.8-2.4t-a95b", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.25}),
@@ -703,7 +744,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 	baseOnly("minimax-m2.5-highspeed", true, RateCard{InputPerM: 0.6, OutputPerM: 2.4, CacheReadPerM: 0.06, CacheWritePerM: 0.375}),
 	baseOnly("minimax-m2.7", true, RateCard{InputPerM: 0.3, OutputPerM: 1.2, CacheReadPerM: 0.03, CacheWritePerM: 0.375}),
 	baseOnly("minimax-m2.7-highspeed", true, RateCard{InputPerM: 0.6, OutputPerM: 2.4, CacheReadPerM: 0.06, CacheWritePerM: 0.375}),
-	baseOnly("minimax-m3", true, RateCard{InputPerM: 0.3, OutputPerM: 1.2, CacheReadPerM: 0.06}),
+	tieredBaseOnly("minimax-m3", true, RateCard{InputPerM: 0.3, OutputPerM: 1.2, CacheReadPerM: 0.06}, "ctx>512k", 2, 2),
 	baseOnly("minimax-m3.1-flash", true, RateCard{InputPerM: 0.15, OutputPerM: 0.6, CacheReadPerM: 0.015}),
 
 	// xAI Grok
@@ -720,20 +761,20 @@ var builtinBillingCatalog = []BillingModelPricing{
 		BillingModel: "grok-4.20",
 		MatchPrefix:  true,
 		Versions: []PriceVersion{
-			{Base: RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.2}},
-			{EffectiveFrom: "2026-05-21T02:23:02+08:00", Base: RateCard{InputPerM: 1.25, OutputPerM: 2.5, CacheReadPerM: 0.2}},
+			{Base: RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.2}, ContextRates: ctxMap("ctx>200k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.2}, 2, 2))},
+			{EffectiveFrom: "2026-05-21T02:23:02+08:00", Base: RateCard{InputPerM: 1.25, OutputPerM: 2.5, CacheReadPerM: 0.2}, ContextRates: ctxMap("ctx>200k", longCtxRate(RateCard{InputPerM: 1.25, OutputPerM: 2.5, CacheReadPerM: 0.2}, 2, 2))},
 		},
 	},
-	baseOnly("grok-4.3", true, RateCard{InputPerM: 1.25, OutputPerM: 2.5, CacheReadPerM: 0.2}),
-	baseOnly("grok-4.5", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.5}),
-	baseOnly("grok-4.6", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.5}),
-	baseOnly("grok-4.7", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.5}),
+	tieredBaseOnly("grok-4.3", true, RateCard{InputPerM: 1.25, OutputPerM: 2.5, CacheReadPerM: 0.2}, "ctx>200k", 2, 2),
+	tieredBaseOnly("grok-4.5", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.5}, "ctx>200k", 2, 2),
+	tieredBaseOnly("grok-4.6", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.5}, "ctx>200k", 2, 2),
+	tieredBaseOnly("grok-4.7", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.5}, "ctx>200k", 2, 2),
 	baseOnly("grok-beta", true, RateCard{InputPerM: 5, OutputPerM: 15}),
-	baseOnly("grok-build-0.1", true, RateCard{InputPerM: 1, OutputPerM: 2, CacheReadPerM: 0.2}),
+	tieredBaseOnly("grok-build-0.1", true, RateCard{InputPerM: 1, OutputPerM: 2, CacheReadPerM: 0.2}, "ctx>200k", 2, 2),
 	baseOnly("grok-code-fast-1", true, RateCard{InputPerM: 0.2, OutputPerM: 1.5, CacheReadPerM: 0.02}),
 	baseOnly("grok-vision", true, RateCard{InputPerM: 5, OutputPerM: 15}),
 	baseOnly("grok-code-fast", true, RateCard{InputPerM: 0.2, OutputPerM: 1.5, CacheReadPerM: 0.02}),
-	baseOnly("grok-build", true, RateCard{InputPerM: 1, OutputPerM: 2, CacheReadPerM: 0.2}),
+	tieredBaseOnly("grok-build", true, RateCard{InputPerM: 1, OutputPerM: 2, CacheReadPerM: 0.2}, "ctx>200k", 2, 2),
 
 	// Xiaomi MiMo
 	{
@@ -789,4 +830,19 @@ var builtinBillingCatalog = []BillingModelPricing{
 	baseOnly("step-3.5-flash", true, RateCard{InputPerM: 0.10461, OutputPerM: 0.31384, CacheReadPerM: 0.02092}),
 	baseOnly("step-3.7-flash", true, RateCard{InputPerM: 0.2, OutputPerM: 1.15, CacheReadPerM: 0.04}),
 	baseOnly("step-5", true, RateCard{InputPerM: 1.04613, OutputPerM: 2.98895, CacheReadPerM: 0.10461}),
+
+	// ByteDance Doubao
+	{
+		BillingModel: "doubao-seed-2.0-code",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{
+				Base: RateCard{InputPerM: 0.457, OutputPerM: 2.286, CacheReadPerM: 0.091},
+				ContextRates: map[string]RateCard{
+					"ctx>32k":  {InputPerM: 0.686, OutputPerM: 3.429, CacheReadPerM: 0.137},
+					"ctx>128k": {InputPerM: 1.371, OutputPerM: 6.857, CacheReadPerM: 0.274},
+				},
+			},
+		},
+	},
 }

@@ -79,6 +79,7 @@ export interface HourOfDayItem {
 }
 export interface FilterOptions {
   agents: string[];
+  agent_labels?: { [key: string]: string};
   models: string[];
   projects: string[];
   devices: Device[];
@@ -136,6 +137,7 @@ export interface SessionSummary {
   device_id: string;
   device_name: string;
   agent: string;
+  agent_label?: string;
   project: string;
   models: string[];
   model_aliases?: { [key: string]: string[]};

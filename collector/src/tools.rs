@@ -154,11 +154,13 @@ impl ToolSidecar {
         let mut out = Self::default();
         let mut cache = cache_path.map(ToolCache::load).unwrap_or_default();
 
+        let normalized_enabled: Vec<String> = enabled_agents
+            .iter()
+            .map(|a| crate::aggregate::normalize_agent_id(a))
+            .collect();
         let wants = |name: &str| {
-            enabled_agents.is_empty()
-                || enabled_agents
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(name))
+            normalized_enabled.is_empty()
+                || normalized_enabled.iter().any(|a| a.eq_ignore_ascii_case(name))
         };
 
         if wants("claude") {
@@ -190,15 +192,23 @@ impl ToolSidecar {
             scan_pi_tools(&pi_root, cutoff, &mut cache, &mut out);
         }
 
-        if wants("antigravity") || wants("antigravity-cli") || wants("antigravity-extension") {
-            let gemini_dir = home_dir.join(".gemini");
+        if wants("antigravity-cli") {
+            let gemini_dir = std::env::var("GEMINI_CLI_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home_dir.join(".gemini"));
             scan_antigravity_tools(
+                "antigravity-cli",
                 &gemini_dir.join("antigravity-cli").join("brain"),
                 cutoff,
                 &mut cache,
                 &mut out,
             );
+        }
+
+        if wants("antigravity") || wants("antigravity-extension") {
+            let gemini_dir = home_dir.join(".gemini");
             scan_antigravity_tools(
+                "antigravity-extension",
                 &gemini_dir.join("antigravity").join("brain"),
                 cutoff,
                 &mut cache,
@@ -269,19 +279,29 @@ impl ToolSidecar {
             sids.push(canonical);
         }
 
-        for sid in &sids {
-            if let Some(tools) = self
-                .tool_calls
-                .get(&(agent.to_string(), (*sid).to_string(), hour_bucket))
-            {
-                for (name, count) in tools {
-                    *out.entry(name.clone()).or_insert(0) += *count;
+        let mut agent_candidates = vec![agent];
+        if agent == "antigravity" {
+            agent_candidates.push("antigravity-extension");
+        }
+
+        for a_cand in &agent_candidates {
+            for sid in &sids {
+                if let Some(tools) = self
+                    .tool_calls
+                    .get(&((*a_cand).to_string(), (*sid).to_string(), hour_bucket))
+                {
+                    for (name, count) in tools {
+                        *out.entry(name.clone()).or_insert(0) += *count;
+                    }
                 }
             }
         }
 
         for ((a, sid, b, model), tools) in &self.model_tool_calls {
-            if a != agent || *b != hour_bucket || !sids.contains(&sid.as_str()) {
+            if !agent_candidates.contains(&a.as_str())
+                || *b != hour_bucket
+                || !sids.contains(&sid.as_str())
+            {
                 continue;
             }
             if consumed_models.contains(&(
@@ -880,6 +900,7 @@ fn parse_pi_tool_file(path: &Path) -> FileScanResult {
 }
 
 fn scan_antigravity_tools(
+    agent: &str,
     brain_root: &Path,
     cutoff: Option<DateTime<Utc>>,
     cache: &mut ToolCache,
@@ -907,7 +928,7 @@ fn scan_antigravity_tools(
         if !transcript.is_file() {
             continue;
         }
-        scan_file_cached("antigravity", &transcript, cutoff, cache, out, |p| {
+        scan_file_cached(agent, &transcript, cutoff, cache, out, |p| {
             parse_antigravity_transcript(p, &conv_id)
         });
     }
@@ -1797,16 +1818,22 @@ mod tests {
 
         let mut cache = ToolCache::default();
         let mut sidecar = ToolSidecar::default();
-        scan_antigravity_tools(&dir, None, &mut cache, &mut sidecar);
+        scan_antigravity_tools("antigravity-cli", &dir, None, &mut cache, &mut sidecar);
 
         let bucket = DateTime::parse_from_rfc3339("2026-11-25T13:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
         let tools = sidecar
-            .lookup_tool_calls("antigravity", conv_id, bucket)
-            .expect("should extract antigravity tool_calls from transcript.jsonl");
+            .lookup_tool_calls("antigravity-cli", conv_id, bucket)
+            .expect("should extract antigravity-cli tool_calls from transcript.jsonl");
         assert_eq!(tools.get("read_file"), Some(&2));
         assert_eq!(tools.get("run_command"), Some(&1));
+        assert!(
+            sidecar
+                .lookup_tool_calls("antigravity", conv_id, bucket)
+                .is_none(),
+            "antigravity-cli tools must stay distinct from antigravity"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

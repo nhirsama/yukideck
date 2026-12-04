@@ -65,6 +65,25 @@ WHERE user_id = $1
   AND model = $6
   AND is_subagent = FALSE;
 
+-- name: DeleteLegacyMergedAntigravityHourlySession :batchexec
+DELETE FROM ai_usage_hourly_sessions
+WHERE user_id = $1
+  AND device_id = $2
+  AND agent = 'antigravity'
+  AND session_id = $3
+  AND hour_bucket = $4
+  AND is_subagent = $5;
+
+-- name: DeleteStaleModelsInHourlySlot :batchexec
+DELETE FROM ai_usage_hourly_sessions
+WHERE user_id = sqlc.arg(user_id)
+  AND device_id = sqlc.arg(device_id)
+  AND agent = sqlc.arg(agent)
+  AND session_id = sqlc.arg(session_id)
+  AND hour_bucket = sqlc.arg(hour_bucket)
+  AND is_subagent = sqlc.arg(is_subagent)
+  AND NOT (model = ANY(sqlc.arg(keep_models)::text[]));
+
 -- name: ListHourlySessions :many
 SELECT
     id, user_id, device_id, agent, session_id, hour_bucket, model, is_subagent,

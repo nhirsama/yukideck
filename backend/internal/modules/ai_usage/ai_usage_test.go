@@ -103,6 +103,15 @@ func (m *memStore) UpsertDeviceFromIngest(_ context.Context, userID int64, dev I
 func (m *memStore) UpsertHourlySessions(_ context.Context, userID int64, rows []HourlySessionRecord, forceOverwrite bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	type slotKey struct {
+		deviceID   string
+		agent      string
+		sessionID  string
+		hourBucket time.Time
+		isSubagent bool
+	}
+	slotKeep := map[slotKey]map[string]struct{}{}
+
 	for _, r := range rows {
 		r.UserID = userID
 		k := sliceKey(userID, r)
@@ -128,6 +137,50 @@ func (m *memStore) UpsertHourlySessions(_ context.Context, userID int64, rows []
 			nonSub := r
 			nonSub.IsSubagent = false
 			delete(m.slices, sliceKey(userID, nonSub))
+		}
+		if IsLegacyMergedAntigravitySurface(r.Agent) {
+			for sk, existing := range m.slices {
+				if existing.UserID == userID &&
+					existing.DeviceID == r.DeviceID &&
+					existing.Agent == "antigravity" &&
+					existing.SessionID == r.SessionID &&
+					existing.HourBucket.Equal(r.HourBucket) &&
+					existing.IsSubagent == r.IsSubagent {
+					delete(m.slices, sk)
+				}
+			}
+		}
+		if forceOverwrite {
+			sk := slotKey{
+				deviceID:   r.DeviceID,
+				agent:      r.Agent,
+				sessionID:  r.SessionID,
+				hourBucket: r.HourBucket.UTC(),
+				isSubagent: r.IsSubagent,
+			}
+			if slotKeep[sk] == nil {
+				slotKeep[sk] = map[string]struct{}{}
+			}
+			slotKeep[sk][r.Model] = struct{}{}
+		}
+	}
+	if forceOverwrite {
+		for k, existing := range m.slices {
+			if existing.UserID != userID {
+				continue
+			}
+			sk := slotKey{
+				deviceID:   existing.DeviceID,
+				agent:      existing.Agent,
+				sessionID:  existing.SessionID,
+				hourBucket: existing.HourBucket.UTC(),
+				isSubagent: existing.IsSubagent,
+			}
+			if keep, ok := slotKeep[sk]; ok {
+				if _, kept := keep[existing.Model]; !kept {
+					delete(m.slices, k)
+				}
+			}
 		}
 	}
 	return nil
@@ -1548,6 +1601,306 @@ func TestCodexFastMergesDisplayAndBillsAtFastMultiplier(t *testing.T) {
 	}
 	if math.Abs(sessions.Sessions[0].CostUSD-12.50) > 1e-6 {
 		t.Fatalf("session CostUSD=%.6f, want 12.50", sessions.Sessions[0].CostUSD)
+	}
+}
+
+func TestLongContextTierPricingAndDisplayGrouping(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	svc := NewService(store)
+
+	bucket := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	_, err := svc.Ingest(ctx, 1, IngestRequest{
+		Device: IngestDevice{DeviceID: "dev-ctx", Name: "MacBook"},
+		Slices: []IngestSlice{
+			// Standard gpt-5.4: 1M in ($2.5) + 1M out ($15) + 1M cache_read ($0.25) = $17.75
+			{
+				Agent:           "codex",
+				SessionID:       "sess-ctx-1",
+				HourBucket:      bucket,
+				Model:           "gpt-5.4",
+				Provider:        "openai",
+				InputTokens:     1_000_000,
+				OutputTokens:    1_000_000,
+				CacheReadTokens: 1_000_000,
+				RequestCount:    1,
+				FirstEventAt:    bucket.Add(1 * time.Minute),
+				LastEventAt:     bucket.Add(2 * time.Minute),
+			},
+			// Long-context gpt-5.4 (>272k): in 2x ($5.0) + out 1.5x ($22.5) + cache_read 2x ($0.5) = $28.00
+			{
+				Agent:           "codex",
+				SessionID:       "sess-ctx-1",
+				HourBucket:      bucket,
+				Model:           "gpt-5.4:ctx>272k",
+				Provider:        "openai",
+				InputTokens:     1_000_000,
+				OutputTokens:    1_000_000,
+				CacheReadTokens: 1_000_000,
+				RequestCount:    1,
+				FirstEventAt:    bucket.Add(3 * time.Minute),
+				LastEventAt:     bucket.Add(4 * time.Minute),
+			},
+			// Stacked fast + long-context gpt-5.4: fast 2x on top of ctx>272k => $56.00
+			{
+				Agent:           "codex",
+				SessionID:       "sess-ctx-1",
+				HourBucket:      bucket,
+				Model:           "gpt-5.4:fast:ctx>272k",
+				Provider:        "openai",
+				InputTokens:     1_000_000,
+				OutputTokens:    1_000_000,
+				CacheReadTokens: 1_000_000,
+				RequestCount:    1,
+				FirstEventAt:    bucket.Add(5 * time.Minute),
+				LastEventAt:     bucket.Add(6 * time.Minute),
+			},
+			// Claude Haiku 5.5 (>100k): 5x across all => 1M in ($0.5) + 1M out ($2.5) = $3.00
+			{
+				Agent:        "claude",
+				SessionID:    "sess-haiku-1",
+				HourBucket:   bucket,
+				Model:        "claude-haiku-5-5-20260901:ctx>100k",
+				Provider:     "anthropic",
+				InputTokens:  1_000_000,
+				OutputTokens: 1_000_000,
+				RequestCount: 1,
+				FirstEventAt: bucket.Add(7 * time.Minute),
+				LastEventAt:  bucket.Add(8 * time.Minute),
+			},
+			// Qwen 3.7 Flash multi-tier: >32k ($0.1 in + $0.4 out = $0.50) and >256k ($0.2 in + $0.8 out = $1.00)
+			{
+				Agent:        "opencode",
+				SessionID:    "sess-qwen-1",
+				HourBucket:   bucket,
+				Model:        "qwen3.7-flash:ctx>32k",
+				Provider:     "alibaba",
+				InputTokens:  1_000_000,
+				OutputTokens: 1_000_000,
+				RequestCount: 1,
+				FirstEventAt: bucket.Add(9 * time.Minute),
+				LastEventAt:  bucket.Add(10 * time.Minute),
+			},
+			{
+				Agent:        "opencode",
+				SessionID:    "sess-qwen-1",
+				HourBucket:   bucket,
+				Model:        "qwen3.7-flash:ctx>256k",
+				Provider:     "alibaba",
+				InputTokens:  1_000_000,
+				OutputTokens: 1_000_000,
+				RequestCount: 1,
+				FirstEventAt: bucket.Add(11 * time.Minute),
+				LastEventAt:  bucket.Add(12 * time.Minute),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Ingest failed: %v", err)
+	}
+
+	summary, err := svc.Summary(ctx, 1, QueryFilter{
+		Start: bucket.Add(-time.Hour),
+		End:   bucket.Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Summary failed: %v", err)
+	}
+
+	// Display grouping must merge all `:ctx>...` and `:fast` variants back into canonical models.
+	byModel := map[string]BreakdownItem{}
+	for _, item := range summary.ByModel {
+		byModel[item.Key] = item
+	}
+	if len(byModel) != 3 {
+		t.Fatalf("expected 3 merged models, got %+v", summary.ByModel)
+	}
+	if math.Abs(byModel["gpt-5.4"].CostUSD-(17.75+28.00+56.00)) > 1e-6 {
+		t.Fatalf("gpt-5.4 CostUSD=%.6f, want 101.75", byModel["gpt-5.4"].CostUSD)
+	}
+	if math.Abs(byModel["claude-haiku-5.5"].CostUSD-3.00) > 1e-6 {
+		t.Fatalf("claude-haiku-5.5 CostUSD=%.6f, want 3.00", byModel["claude-haiku-5.5"].CostUSD)
+	}
+	if math.Abs(byModel["qwen3.7-flash"].CostUSD-1.50) > 1e-6 {
+		t.Fatalf("qwen3.7-flash CostUSD=%.6f, want 1.50", byModel["qwen3.7-flash"].CostUSD)
+	}
+
+	// Force overwrite of sess-ctx-1 with ONLY `gpt-5.4:ctx>272k` must purge stale `gpt-5.4` & `gpt-5.4:fast:ctx>272k`.
+	_, err = svc.Ingest(ctx, 1, IngestRequest{
+		Device:         IngestDevice{DeviceID: "dev-ctx", Name: "MacBook"},
+		ForceOverwrite: true,
+		Slices: []IngestSlice{
+			{
+				Agent:           "codex",
+				SessionID:       "sess-ctx-1",
+				HourBucket:      bucket,
+				Model:           "gpt-5.4:ctx>272k",
+				Provider:        "openai",
+				InputTokens:     1_000_000,
+				OutputTokens:    1_000_000,
+				CacheReadTokens: 1_000_000,
+				RequestCount:    1,
+				FirstEventAt:    bucket.Add(3 * time.Minute),
+				LastEventAt:     bucket.Add(4 * time.Minute),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ForceOverwrite Ingest failed: %v", err)
+	}
+	detail, err := svc.SessionDetail(ctx, 1, "sess-ctx-1", "dev-ctx")
+	if err != nil {
+		t.Fatalf("SessionDetail failed: %v", err)
+	}
+	if len(detail.Slices) != 1 || detail.Slices[0].RawModel != "gpt-5.4:ctx>272k" {
+		t.Fatalf("stale models were not cleaned on force_overwrite: %+v", detail.Slices)
+	}
+}
+
+func TestAgentNamingPreservesSurfacesAndCleansLegacyAntigravity(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	svc := NewService(store)
+
+	bucket := time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)
+
+	// Simulate a legacy slice previously folded into `agent = "antigravity"`.
+	_, err := svc.Ingest(ctx, 1, IngestRequest{
+		Device: IngestDevice{DeviceID: "dev-ag", Name: "Workstation"},
+		Slices: []IngestSlice{
+			{
+				Agent:        "antigravity",
+				SessionID:    "ag-cli-uuid-1",
+				HourBucket:   bucket,
+				Model:        "gemini-3.1-pro",
+				Provider:     "google",
+				InputTokens:  500_000,
+				OutputTokens: 100_000,
+				RequestCount: 2,
+				FirstEventAt: bucket.Add(1 * time.Minute),
+				LastEventAt:  bucket.Add(5 * time.Minute),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("legacy Ingest failed: %v", err)
+	}
+
+	// Re-sync with upgraded collector preserving distinct surfaces: antigravity-cli, antigravity-extension, claude_code, codex.
+	_, err = svc.Ingest(ctx, 1, IngestRequest{
+		Device:         IngestDevice{DeviceID: "dev-ag", Name: "Workstation"},
+		ForceOverwrite: true,
+		Slices: []IngestSlice{
+			{
+				Agent:        "antigravity-cli",
+				SessionID:    "ag-cli-uuid-1",
+				HourBucket:   bucket,
+				Model:        "gemini-3.1-pro:ctx>200k",
+				Provider:     "google",
+				InputTokens:  500_000,
+				OutputTokens: 100_000,
+				RequestCount: 2,
+				FirstEventAt: bucket.Add(1 * time.Minute),
+				LastEventAt:  bucket.Add(5 * time.Minute),
+			},
+			{
+				Agent:        "antigravity-extension",
+				SessionID:    "ag-ext-uuid-2",
+				HourBucket:   bucket,
+				Model:        "gemini-3.1-pro",
+				Provider:     "google",
+				InputTokens:  200_000,
+				OutputTokens: 50_000,
+				RequestCount: 1,
+				FirstEventAt: bucket.Add(10 * time.Minute),
+				LastEventAt:  bucket.Add(12 * time.Minute),
+			},
+			{
+				Agent:        "claude_code",
+				SessionID:    "cc-uuid-3",
+				HourBucket:   bucket,
+				Model:        "claude-sonnet-4-6",
+				Provider:     "anthropic",
+				InputTokens:  100_000,
+				OutputTokens: 20_000,
+				RequestCount: 1,
+				FirstEventAt: bucket.Add(15 * time.Minute),
+				LastEventAt:  bucket.Add(16 * time.Minute),
+			},
+			{
+				Agent:        "codex",
+				SessionID:    "cdx-uuid-4",
+				HourBucket:   bucket,
+				Model:        "gpt-5.4",
+				Provider:     "openai",
+				InputTokens:  100_000,
+				OutputTokens: 20_000,
+				RequestCount: 1,
+				FirstEventAt: bucket.Add(20 * time.Minute),
+				LastEventAt:  bucket.Add(21 * time.Minute),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upgraded Ingest failed: %v", err)
+	}
+
+	summary, err := svc.Summary(ctx, 1, QueryFilter{
+		Start: bucket.Add(-time.Hour),
+		End:   bucket.Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Summary failed: %v", err)
+	}
+
+	// Legacy folded `antigravity` row for `ag-cli-uuid-1` must be gone (no double counting).
+	if summary.SessionCount != 4 {
+		t.Fatalf("SessionCount=%d, want 4 (legacy antigravity row should be purged)", summary.SessionCount)
+	}
+	wantLabels := map[string]string{
+		"antigravity-cli":       "Antigravity CLI",
+		"antigravity-extension": "Antigravity IDE Extension",
+		"claude":                "Claude Code",
+		"codex":                 "Codex",
+	}
+	for k, want := range wantLabels {
+		if got := summary.Filters.AgentLabels[k]; got != want {
+			t.Fatalf("AgentLabels[%q]=%q, want %q", k, got, want)
+		}
+	}
+	if _, leaked := summary.Filters.AgentLabels["antigravity"]; leaked {
+		t.Fatalf("unexpected legacy antigravity entry remained: %+v", summary.Filters.AgentLabels)
+	}
+
+	// Filtering by display name ("Antigravity CLI") should resolve to canonical slug `antigravity-cli`.
+	filtered, err := svc.Sessions(ctx, 1, QueryFilter{
+		Start: bucket.Add(-time.Hour),
+		End:   bucket.Add(2 * time.Hour),
+		Agent: "Antigravity CLI",
+	}, 1, 20)
+	if err != nil {
+		t.Fatalf("Sessions failed: %v", err)
+	}
+	if len(filtered.Sessions) != 1 || filtered.Sessions[0].Agent != "antigravity-cli" || filtered.Sessions[0].AgentLabel != "Antigravity CLI" {
+		t.Fatalf("unexpected filtered session: %+v", filtered.Sessions)
+	}
+
+	// Trends grouped by agent should use canonical display names.
+	trends, err := svc.Trends(ctx, 1, QueryFilter{
+		Start: bucket.Add(-time.Hour),
+		End:   bucket.Add(2 * time.Hour),
+	}, "hour", "agent")
+	if err != nil {
+		t.Fatalf("Trends failed: %v", err)
+	}
+	seriesSet := map[string]bool{}
+	for _, k := range trends.SeriesKeys {
+		seriesSet[k] = true
+	}
+	for _, want := range []string{"Antigravity CLI", "Antigravity IDE Extension", "Claude Code", "Codex"} {
+		if !seriesSet[want] {
+			t.Fatalf("Trends SeriesKeys=%v missing %q", trends.SeriesKeys, want)
+		}
 	}
 }
 
