@@ -603,6 +603,7 @@ func TestPauseTimedAutoResumeAndIndefinitePause(t *testing.T) {
 	_, _ = store.UpdateItem(ctx, *item)
 
 	// 1. Timed pause until Dec 2 10:00 (covers Dec 1 09:00 and Dec 2 09:00)
+	svc.nowFunc = func() time.Time { return time.Date(2026, 12, 1, 8, 0, 0, 0, loc) }
 	resumeAt := time.Date(2026, 12, 2, 10, 0, 0, 0, loc).UTC()
 	pausedView, err := svc.PauseItem(ctx, 1, item.ID, PauseItemInput{Until: &resumeAt})
 	if err != nil {
@@ -638,6 +639,7 @@ func TestPauseTimedAutoResumeAndIndefinitePause(t *testing.T) {
 	}
 
 	// 2. Indefinite pause sets next_trigger_at = nil until manual resume
+	svc.nowFunc = func() time.Time { return time.Date(2026, 12, 2, 10, 5, 0, 0, loc) }
 	indefView, err := svc.PauseItem(ctx, 1, item.ID, PauseItemInput{Indefinite: true})
 	if err != nil {
 		t.Fatalf("PauseItem indefinite: %v", err)

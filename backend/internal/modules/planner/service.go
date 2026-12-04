@@ -76,7 +76,7 @@ func (s *Service) CreateItem(ctx context.Context, userID int64, in UpsertItemInp
 	if strings.TrimSpace(in.Timezone) == "" {
 		in.Timezone = auth.UserTimezone(ctx)
 	}
-	rec, err := buildItemRecord(userID, 0, StatusPending, in, time.Now().UTC())
+	rec, err := buildItemRecord(userID, 0, StatusPending, in, s.nowUTC())
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +105,7 @@ func (s *Service) UpdateItem(ctx context.Context, userID, id int64, in UpsertIte
 		}
 	}
 
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	rec, err := buildItemRecord(userID, id, existing.Status, in, now)
 	if err != nil {
 		return nil, err
@@ -171,7 +171,7 @@ func (s *Service) CompleteItem(ctx context.Context, userID, id int64) (*ItemView
 			item.Status = StatusPending
 			item.TargetAt = &nextTarget
 			settledKeys, _ := s.store.ListSettledTriggerKeys(ctx, item.ID)
-			item.NextTriggerAt = ComputeNextTrigger(*item, settledKeys, time.Now().UTC().Truncate(time.Minute))
+			item.NextTriggerAt = ComputeNextTrigger(*item, settledKeys, s.nowUTC().Truncate(time.Minute))
 		} else {
 			item.Status = StatusDone
 			item.NextTriggerAt = nil
@@ -305,7 +305,7 @@ func (s *Service) ReopenItem(ctx context.Context, userID, id int64) (*ItemView, 
 	item.Paused = false
 	item.PausedUntil = nil
 	settledKeys, _ := s.store.ListSettledTriggerKeys(ctx, item.ID)
-	item.NextTriggerAt = ComputeNextTrigger(*item, settledKeys, time.Now().UTC().Truncate(time.Minute))
+	item.NextTriggerAt = ComputeNextTrigger(*item, settledKeys, s.nowUTC().Truncate(time.Minute))
 
 	updated, err := s.store.UpdateItem(ctx, *item)
 	if err != nil {
@@ -331,7 +331,7 @@ func (s *Service) PauseItem(ctx context.Context, userID, id int64, in PauseItemI
 		return nil, httpx.BadRequest("无目标时间的待办无需暂停通知")
 	}
 
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	item.Paused = true
 	item.RetryState = nil
 	if in.Indefinite {
@@ -368,7 +368,7 @@ func (s *Service) ResumeItem(ctx context.Context, userID, id int64) (*ItemView, 
 		return &v, nil
 	}
 
-	resumed, err := resumePausedItem(ctx, s.store, *item, time.Now().UTC())
+	resumed, err := resumePausedItem(ctx, s.store, *item, s.nowUTC())
 	if err != nil {
 		return nil, httpx.Internal("恢复通知失败", err)
 	}
@@ -388,7 +388,7 @@ func (s *Service) TestItem(ctx context.Context, userID, id int64) error {
 	if s.notifier == nil {
 		return httpx.Internal("消息中枢未初始化", nil)
 	}
-	msg := BuildReminderMessage(*item, "手动测试", EventReminder, time.Now().UTC())
+	msg := BuildReminderMessage(*item, "手动测试", EventReminder, s.nowUTC())
 	results, err := s.notifier.Send(ctx, userID, item.ChannelIDs, msg)
 	if err != nil {
 		return httpx.BadRequest("测试推送失败: " + err.Error())
