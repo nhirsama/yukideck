@@ -158,10 +158,18 @@ fn clean_path_str(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut s = trimmed.to_string();
+    let mut s = if cfg!(windows) || is_windows_path(trimmed) {
+        trimmed.replace('/', "\\")
+    } else {
+        trimmed.to_string()
+    };
     while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
-        // Preserve Windows drive root like `C:/` or `C:\`.
+        // Preserve Windows drive root like `C:\` (or `C:/`).
         if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        // Preserve UNC prefix `\\`.
+        if s == "\\\\" {
             break;
         }
         s.pop();
@@ -178,14 +186,17 @@ fn clean_path_buf(path: &Path) -> String {
     clean_path_str(&raw).unwrap_or_else(|| raw.into_owned())
 }
 
-fn is_abs_path(s: &str) -> bool {
+fn is_windows_path(s: &str) -> bool {
     let bytes = s.as_bytes();
-    s.starts_with('/')
-        || s.starts_with("\\\\")
+    s.starts_with("\\\\")
         || (bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'/' || bytes[2] == b'\\'))
+}
+
+fn is_abs_path(s: &str) -> bool {
+    s.starts_with('/') || is_windows_path(s)
 }
 
 /// Resolves the repository root for a recorded path using in-repo worktree markers,
@@ -365,22 +376,22 @@ mod tests {
     #[test]
     fn merges_subdirs_linked_worktrees_and_in_repo_worktree_markers() {
         let home = unique_tmp_dir("merges");
-        let main = home.join("code/yukideck");
-        let subdir = main.join("backend/internal");
+        let main = home.join("code").join("yukideck");
+        let subdir = main.join("backend").join("internal");
         fs::create_dir_all(main.join(".git")).unwrap();
         fs::create_dir_all(&subdir).unwrap();
 
-        let ext_wt = home.join("elsewhere/yukideck-feat");
+        let ext_wt = home.join("elsewhere").join("yukideck-feat");
         link_worktree(&main.join(".git"), &ext_wt);
         let ext_wt_sub = ext_wt.join("frontend");
         fs::create_dir_all(&ext_wt_sub).unwrap();
 
         // Deleted worktrees under `.worktrees/` and `.claude/worktrees/`
-        let deleted_wt_1 = main.join(".worktrees/old-branch/src");
-        let deleted_wt_2 = main.join(".claude/worktrees/task-42");
+        let deleted_wt_1 = main.join(".worktrees").join("old-branch").join("src");
+        let deleted_wt_2 = main.join(".claude").join("worktrees").join("task-42");
 
         // Submodule has `.git` file WITHOUT `commondir` -> stays independent
-        let submod_gitdir = main.join(".git/modules/submod");
+        let submod_gitdir = main.join(".git").join("modules").join("submod");
         fs::create_dir_all(&submod_gitdir).unwrap();
         let submod = main.join("submod");
         fs::create_dir_all(&submod).unwrap();
@@ -436,14 +447,14 @@ mod tests {
         fs::create_dir_all(&notes).unwrap();
 
         // Sibling `<repo>-worktrees/` convention
-        let wt_folder = home.join("src/demo-worktrees");
+        let wt_folder = home.join("src").join("demo-worktrees");
         let main_checkout = wt_folder.join("demo");
         fs::create_dir_all(main_checkout.join(".git")).unwrap();
         let removed_wt = wt_folder.join("demo-issue-9");
 
         // Bare repo with linked worktree
-        let bare = home.join("src/tool.git");
-        let bare_wt = home.join("src/tool-main");
+        let bare = home.join("src").join("tool.git");
+        let bare_wt = home.join("src").join("tool-main");
         link_worktree(&bare, &bare_wt);
 
         let notes_s = clean_path_buf(&notes);
@@ -489,5 +500,30 @@ mod tests {
             resolver.resolve(Some("-home-ling-code-yukideck--claude-worktrees-t1"), None).as_deref(),
             Some("-home-ling-code-yukideck")
         );
+    }
+
+    #[test]
+    fn normalizes_windows_separators() {
+        assert_eq!(
+            clean_path_str("C:/Users/runner/code/yukideck/").as_deref(),
+            Some(r"C:\Users\runner\code\yukideck")
+        );
+        assert_eq!(
+            clean_path_str(r"C:\Users\runner\code/yukideck\").as_deref(),
+            Some(r"C:\Users\runner\code\yukideck")
+        );
+        assert_eq!(clean_path_str("C:/").as_deref(), Some(r"C:\"));
+        assert_eq!(
+            clean_path_str(r"\\server\share/repo/").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+
+        let slash = "C:/Users/runner/code/yukideck";
+        let mixed = r"C:\Users\runner\code/yukideck";
+        let native = r"C:\Users\runner\code\yukideck";
+        let resolver = ProjectResolver::from_paths([slash, mixed, native], None);
+        for p in [slash, mixed, native] {
+            assert_eq!(resolver.resolve(Some(p), None).as_deref(), Some(native));
+        }
     }
 }
