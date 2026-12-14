@@ -2,6 +2,7 @@ package assets
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"sort"
@@ -2038,6 +2039,9 @@ func parseDate(raw string) (time.Time, error) {
 	t, err := time.Parse(dateLayout, strings.TrimSpace(raw))
 	if err != nil {
 		return time.Time{}, err
+	}
+	if t.Year() < 1970 || t.Year() > 2100 {
+		return time.Time{}, fmt.Errorf("日期年份需在 1970 到 2100 之间")
 	}
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), nil
 }

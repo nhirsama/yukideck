@@ -42,13 +42,13 @@ const (
 	defaultTestRateWindow        = time.Hour
 	defaultSMTPTestMaxPerWindow  = 10
 	defaultOtherTestMaxPerWindow = 20
+	defaultPushMaxPerMinute      = 60
+	defaultWebhookMaxPerMinute   = 120
 	defaultAuthFailureThreshold  = 3
+	maxChannelsPerUser           = 30
+	maxPushEndpointTargets       = 20
+	maxSendFanoutConcurrency     = 8
 )
-
-type testRateKey struct {
-	userID int64
-	bucket string
-}
 
 type Service struct {
 	store                Store
@@ -61,13 +61,13 @@ type Service struct {
 	userLoader           func(ctx context.Context, userID int64) (*auth.User, error)
 	logger               *slog.Logger
 	guardMu              sync.Mutex
-	testCallTimestamps   map[testRateKey][]time.Time
+	rateLimiter          *httpx.SlidingWindowLimiter
 	authFailureCounts    map[int64]int
 	testRateWindow       time.Duration
 	smtpTestMaxPerWindow int
 	otherTestMaxPerWin   int
+	pushMaxPerMinute     int
 	authFailureThreshold int
-	nowFunc              func() time.Time
 }
 
 func NewService(
@@ -91,13 +91,13 @@ func NewService(
 		sendTimeout:          sendTimeout,
 		retryBackoffs:        append([]time.Duration(nil), defaultSendRetryBackoffs...),
 		logger:               logger,
-		testCallTimestamps:   make(map[testRateKey][]time.Time),
+		rateLimiter:          httpx.NewSlidingWindowLimiter(4096),
 		authFailureCounts:    make(map[int64]int),
 		testRateWindow:       defaultTestRateWindow,
 		smtpTestMaxPerWindow: defaultSMTPTestMaxPerWindow,
 		otherTestMaxPerWin:   defaultOtherTestMaxPerWindow,
+		pushMaxPerMinute:     defaultPushMaxPerMinute,
 		authFailureThreshold: defaultAuthFailureThreshold,
-		nowFunc:              time.Now,
 	}
 }
 
@@ -121,6 +121,15 @@ func (s *Service) SetTestRateLimits(window time.Duration, smtpMax, otherMax int)
 	}
 }
 
+// SetPushRateLimit overrides per-user PushURL rate limit per minute (for deterministic tests).
+func (s *Service) SetPushRateLimit(maxPerMinute int) {
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+	if maxPerMinute > 0 {
+		s.pushMaxPerMinute = maxPerMinute
+	}
+}
+
 // SetAuthFailureThreshold overrides the consecutive auth failure count that auto-disables a channel.
 func (s *Service) SetAuthFailureThreshold(threshold int) {
 	s.guardMu.Lock()
@@ -132,10 +141,8 @@ func (s *Service) SetAuthFailureThreshold(threshold int) {
 
 // SetClock overrides the wall clock used for sliding-window rate limiting (for deterministic tests).
 func (s *Service) SetClock(fn func() time.Time) {
-	s.guardMu.Lock()
-	defer s.guardMu.Unlock()
-	if fn != nil {
-		s.nowFunc = fn
+	if s.rateLimiter != nil {
+		s.rateLimiter.SetClock(fn)
 	}
 }
 
@@ -224,6 +231,9 @@ func (s *Service) CreateChannel(ctx context.Context, userID int64, in UpsertChan
 	if !in.EnableOutbound && !in.EnableInbound {
 		return nil, httpx.BadRequest("至少需要开启发送或接收能力中的一项")
 	}
+	if existingList, listErr := s.store.ListChannels(ctx, userID); listErr == nil && len(existingList) >= maxChannelsPerUser {
+		return nil, httpx.BadRequest(fmt.Sprintf("单个账号最多配置 %d 个消息渠道", maxChannelsPerUser))
+	}
 
 	merged, err := driver.ValidateAndMergeConfig(nil, in.Config)
 	if err != nil {
@@ -291,6 +301,9 @@ func (s *Service) UpdateChannel(ctx context.Context, userID, id int64, in Upsert
 	}
 	if !in.EnableOutbound && !in.EnableInbound {
 		return nil, httpx.BadRequest("至少需要开启发送或接收能力中的一项")
+	}
+	if existingList, listErr := s.store.ListChannels(ctx, userID); listErr == nil && len(existingList) >= maxChannelsPerUser {
+		return nil, httpx.BadRequest(fmt.Sprintf("单个账号最多配置 %d 个消息渠道", maxChannelsPerUser))
 	}
 
 	oldCfg, err := s.decryptMap(existing.ConfigEnc)
@@ -464,11 +477,14 @@ func (s *Service) Send(ctx context.Context, userID int64, targetChannelIDs []int
 	}
 
 	results := make([]DeliveryResult, len(targets))
+	sem := make(chan struct{}, maxSendFanoutConcurrency)
 	var wg sync.WaitGroup
 	for i, ch := range targets {
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(idx int, rec ChannelRecord) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			res := DeliveryResult{
 				ChannelID:   rec.ID,
 				ChannelName: rec.Name,
@@ -591,6 +607,9 @@ func (s *Service) DispatchResolvedPushEndpoint(ctx context.Context, ep *PushEndp
 	if ep == nil || !ep.Enabled {
 		return nil, httpx.NotFound("推送终结点不存在或已停用")
 	}
+	if err := s.allowPushCall(ep.UserID); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Content) == "" {
 		return nil, httpx.BadRequest("推送内容不能为空（请提供有效的消息内容）")
 	}
@@ -708,6 +727,9 @@ func (s *Service) UpdateInboundSettings(ctx context.Context, userID int64, in Up
 }
 
 func (s *Service) HandleWebhook(ctx context.Context, driverType string, channelID int64, r *http.Request) error {
+	if s.rateLimiter != nil && !s.rateLimiter.Allow(fmt.Sprintf("webhook:%d", channelID), defaultWebhookMaxPerMinute, time.Minute) {
+		return httpx.TooManyRequests("Webhook 请求频率过高")
+	}
 	rec, err := s.store.GetChannelByID(ctx, channelID)
 	if err != nil {
 		return httpx.Internal("查询渠道失败", err)
@@ -803,6 +825,9 @@ func (s *Service) validatePushEndpointInput(ctx context.Context, userID, exclude
 	if in.TargetMode == "selected" {
 		if len(in.TargetChannelIDs) == 0 {
 			return "", "", httpx.BadRequest("选择指定渠道模式时，至少需要勾选一个具备发送能力的渠道")
+		}
+		if len(in.TargetChannelIDs) > maxPushEndpointTargets {
+			return "", "", httpx.BadRequest(fmt.Sprintf("单个推送终结点最多关联 %d 个目标渠道", maxPushEndpointTargets))
 		}
 		outboundChannels, err := s.ListChannels(ctx, userID, CapOutbound)
 		if err != nil {
@@ -911,39 +936,43 @@ func (s *Service) decryptMap(enc string) (map[string]any, error) {
 
 func (s *Service) allowTestCall(userID int64, channelType string) error {
 	s.guardMu.Lock()
-	defer s.guardMu.Unlock()
-
-	now := s.nowFunc()
 	window := s.testRateWindow
+	smtpLimit := s.smtpTestMaxPerWindow
+	otherLimit := s.otherTestMaxPerWin
+	s.guardMu.Unlock()
+
 	if window <= 0 {
 		window = defaultTestRateWindow
 	}
-	cutoff := now.Add(-window)
-
 	bucket := "other"
-	limit := s.otherTestMaxPerWin
+	limit := otherLimit
 	label := "渠道测试"
 	if strings.EqualFold(strings.TrimSpace(channelType), "smtp") {
 		bucket = "smtp"
-		limit = s.smtpTestMaxPerWindow
+		limit = smtpLimit
 		label = "SMTP 测试"
 	}
-	if limit <= 0 {
+	if limit <= 0 || s.rateLimiter == nil {
 		return nil
 	}
-
-	key := testRateKey{userID: userID, bucket: bucket}
-	recent := s.testCallTimestamps[key][:0]
-	for _, ts := range s.testCallTimestamps[key] {
-		if ts.After(cutoff) {
-			recent = append(recent, ts)
-		}
-	}
-	if len(recent) >= limit {
-		s.testCallTimestamps[key] = recent
+	key := fmt.Sprintf("test:%d:%s", userID, bucket)
+	if !s.rateLimiter.Allow(key, limit, window) {
 		return httpx.TooManyRequests(fmt.Sprintf("%s频率过高，请稍后再试（每小时最多 %d 次）", label, limit))
 	}
-	s.testCallTimestamps[key] = append(recent, now)
+	return nil
+}
+
+func (s *Service) allowPushCall(userID int64) error {
+	s.guardMu.Lock()
+	limit := s.pushMaxPerMinute
+	s.guardMu.Unlock()
+	if limit <= 0 || s.rateLimiter == nil {
+		return nil
+	}
+	key := fmt.Sprintf("push:%d", userID)
+	if !s.rateLimiter.Allow(key, limit, time.Minute) {
+		return httpx.TooManyRequests(fmt.Sprintf("推送终结点调用频率过高，请稍后再试（每分钟最多 %d 次）", limit))
+	}
 	return nil
 }
 

@@ -36,7 +36,8 @@ func daysInMonth(year int, month time.Month) int {
 func daysBetween(a, b time.Time) int {
 	a = truncateDate(a)
 	b = truncateDate(b)
-	return int(math.Round(b.Sub(a).Hours() / 24))
+	// Use Unix seconds (int64) rather than time.Duration (which clamps at ±292 years).
+	return int((b.Unix() - a.Unix()) / 86400)
 }
 
 // addBillingCycles advances (or rewinds when k < 0) anchor by k * interval units,
@@ -101,12 +102,13 @@ func alignAnchorForStart(anchor, start time.Time, interval int32, unit string) (
 	b0 = addBillingCycles(anchor, interval, unit, k)
 	b1 = addBillingCycles(anchor, interval, unit, k+1)
 
-	for !b1.After(start) {
+	const maxAlignSteps = 128
+	for steps := 0; !b1.After(start) && steps < maxAlignSteps; steps++ {
 		k++
 		b0 = b1
 		b1 = addBillingCycles(anchor, interval, unit, k+1)
 	}
-	for b0.After(start) {
+	for steps := 0; b0.After(start) && steps < maxAlignSteps; steps++ {
 		k--
 		b1 = b0
 		b0 = addBillingCycles(anchor, interval, unit, k)

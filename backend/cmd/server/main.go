@@ -46,6 +46,8 @@ func main() {
 		Addr:              cfg.HTTPAddr,
 		Handler:           application.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	errCh := make(chan error, 1)

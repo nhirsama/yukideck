@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -15,8 +16,12 @@ import (
 )
 
 const (
-	UploadModeDirect = "direct"
-	UploadModeProxy  = "proxy"
+	UploadModeDirect       = "direct"
+	UploadModeProxy        = "proxy"
+	maxBatchEntryItems     = 200
+	maxListPrefixPages     = 10
+	maxListPrefixObjects   = 5000
+	maxProxyUploadInFlight = 4
 )
 
 type PlainConfig struct {
@@ -84,6 +89,12 @@ func (s *Service) SaveConfig(ctx context.Context, userID int64, in SaveConfigInp
 
 	if endpoint == "" || bucket == "" || accessKey == "" || publicBaseURL == "" {
 		return nil, httpx.BadRequest("Endpoint、Bucket、AccessKey 与公开访问 URL 均为必填项")
+	}
+	if err := validateStorageURL(endpoint, true); err != nil {
+		return nil, httpx.BadRequest("S3 Endpoint " + err.Error())
+	}
+	if err := validateStorageURL(publicBaseURL, false); err != nil {
+		return nil, httpx.BadRequest("公开访问 URL " + err.Error())
 	}
 
 	existing, err := s.store.GetConfig(ctx, userID)
@@ -702,6 +713,9 @@ func (s *Service) MoveEntries(ctx context.Context, userID int64, items []PathIte
 	if len(items) == 0 {
 		return 0, httpx.BadRequest("请选择要移动的项目")
 	}
+	if len(items) > maxBatchEntryItems {
+		return 0, httpx.BadRequest(fmt.Sprintf("单次最多批量移动 %d 个项目", maxBatchEntryItems))
+	}
 	b, _, err := s.userBucket(ctx, userID)
 	if err != nil {
 		return 0, err
@@ -792,6 +806,9 @@ func (s *Service) MoveEntries(ctx context.Context, userID int64, items []PathIte
 func (s *Service) DeleteEntries(ctx context.Context, userID int64, items []PathItem) (int, error) {
 	if len(items) == 0 {
 		return 0, httpx.BadRequest("请选择要删除的项目")
+	}
+	if len(items) > maxBatchEntryItems {
+		return 0, httpx.BadRequest(fmt.Sprintf("单次最多批量删除 %d 个项目", maxBatchEntryItems))
 	}
 	b, _, err := s.userBucket(ctx, userID)
 	if err != nil {
@@ -890,21 +907,43 @@ func (s *Service) toConfigView(rec ConfigRecord) (*ConfigView, error) {
 	}, nil
 }
 
+func validateStorageURL(raw string, requireHTTPS bool) error {
+	if strings.ContainsAny(raw, "\r\n ") {
+		return fmt.Errorf("不能包含空格或换行符")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("格式无效")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if requireHTTPS {
+		if scheme != "https" {
+			return fmt.Errorf("仅支持公网 https:// 协议")
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("仅支持 http:// 或 https:// 协议")
+	}
+	return nil
+}
+
 func listAllByPrefix(ctx context.Context, b Bucket, prefix string) ([]S3Object, error) {
 	var all []S3Object
 	cursor := ""
-	for {
+	for page := 0; page < maxListPrefixPages; page++ {
 		res, err := b.List(ctx, prefix, "", cursor, 1000)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, res.Objects...)
+		if len(all) > maxListPrefixObjects {
+			return nil, fmt.Errorf("目录内对象数量超出单次操作安全上限 (%d)", maxListPrefixObjects)
+		}
 		if !res.Truncated || res.NextCursor == "" {
-			break
+			return all, nil
 		}
 		cursor = res.NextCursor
 	}
-	return all, nil
+	return nil, fmt.Errorf("目录分页超出单次操作安全上限 (%d 页)", maxListPrefixPages)
 }
 
 func runConcurrent[T any](items []T, concurrency int, fn func(T) error) error {

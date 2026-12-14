@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"yukideck/internal/core/httpx"
@@ -115,8 +116,14 @@ func (w *WakeupWorker) Run(ctx context.Context) {
 	}
 }
 
+const (
+	workerDispatchConcurrency = 4
+	perItemProcessTimeout     = 30 * time.Second
+)
+
 // ProcessDueOnce processes all items whose next_trigger_at <= now.
-// Exposed for deterministic unit testing.
+// Uses a bounded worker pool with per-item timeouts so one user's slow channel
+// cannot head-of-line block reminders for other users.
 func (w *WakeupWorker) ProcessDueOnce(ctx context.Context) {
 	now := w.nowFunc().UTC()
 	items, err := w.store.ListDueItems(ctx, now)
@@ -126,9 +133,29 @@ func (w *WakeupWorker) ProcessDueOnce(ctx context.Context) {
 		}
 		return
 	}
-	for _, item := range items {
-		w.processItem(ctx, item, now)
+	if len(items) == 0 {
+		return
 	}
+	if len(items) == 1 {
+		itemCtx, cancel := context.WithTimeout(ctx, perItemProcessTimeout)
+		defer cancel()
+		w.processItem(itemCtx, items[0], now)
+		return
+	}
+	sem := make(chan struct{}, workerDispatchConcurrency)
+	var wg sync.WaitGroup
+	for _, item := range items {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(it ItemRecord) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			itemCtx, cancel := context.WithTimeout(ctx, perItemProcessTimeout)
+			defer cancel()
+			w.processItem(itemCtx, it, now)
+		}(item)
+	}
+	wg.Wait()
 }
 
 func (w *WakeupWorker) processItem(ctx context.Context, item ItemRecord, now time.Time) {

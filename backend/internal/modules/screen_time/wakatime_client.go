@@ -12,13 +12,18 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"yukideck/internal/core/httpx"
 )
 
 const (
-	DefaultWakaTimeBaseURL = "https://wakatime.com/api/v1"
-	maxExternalBodyBytes   = 10 << 20  // 10 MiB for regular JSON endpoints
-	maxDataDumpStreamBytes = 512 << 20 // 512 MiB guardrail for streaming data_dumps
-	defaultRequestTimeout  = 15 * time.Second
+	DefaultWakaTimeBaseURL  = "https://wakatime.com/api/v1"
+	maxExternalBodyBytes    = 10 << 20  // 10 MiB for regular JSON endpoints
+	maxDataDumpStreamBytes  = 512 << 20 // 512 MiB guardrail for streaming data_dumps
+	maxDumpImportHeartbeats = 2_000_000 // Hard row cap across a single history import
+	maxFlatArrayHeartbeats  = 200_000   // Memory cap when fallback flat-array dump must buffer in RAM
+	maxSkippedJSONDepth     = 64
+	defaultRequestTimeout   = 15 * time.Second
 )
 
 var (
@@ -137,19 +142,16 @@ func NewHTTPWakaTimeClient(timeout time.Duration) *HTTPWakaTimeClient {
 	if timeout <= 0 {
 		timeout = defaultRequestTimeout
 	}
-	client := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			// Never leak Authorization header to an unrelated host or over HTTP downgrade.
-			if len(via) > 0 && !sameTrustBoundary(via[0].URL, req.URL) {
-				req.Header.Del("Authorization")
-			}
-			return nil
-		},
-	}
+	client := httpx.NewSafeHTTPClient(timeout, func(req *http.Request, via []*http.Request) error {
+		if err := httpx.CheckHTTPSRedirect(req, via); err != nil {
+			return err
+		}
+		// Never leak Authorization header to an unrelated host.
+		if len(via) > 0 && !sameTrustBoundary(via[0].URL, req.URL) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	})
 	return &HTTPWakaTimeClient{httpClient: client}
 }
 
@@ -158,13 +160,16 @@ func ValidateBaseURL(raw string) (string, error) {
 	if trimmed == "" {
 		return DefaultWakaTimeBaseURL, nil
 	}
+	if strings.ContainsAny(trimmed, "\r\n ") {
+		return "", errors.New("API Base URL 不能包含空格或换行符")
+	}
 	trimmed = strings.TrimRight(trimmed, "/")
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("无效的 API Base URL: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", errors.New("API Base URL 仅支持 http 或 https 协议")
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("API Base URL 仅支持公网 https:// 协议")
 	}
 	if u.Host == "" {
 		return "", errors.New("API Base URL 缺少主机地址")
@@ -683,12 +688,17 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 	onDay func(day WakaHeartbeatDumpDay) error,
 ) error {
 	dlParsed, err := url.Parse(strings.TrimSpace(downloadURL))
-	if err != nil || (dlParsed.Scheme != "http" && dlParsed.Scheme != "https") || dlParsed.Host == "" {
-		return errors.New("无效的导出下载地址")
+	if err != nil || !strings.EqualFold(dlParsed.Scheme, "https") || dlParsed.Host == "" {
+		return errors.New("无效的导出下载地址（仅支持 https://）")
 	}
 	baseParsed, _ := url.Parse(strings.TrimSpace(baseURL))
 
+	streamTransport := c.httpClient.Transport
+	if streamTransport == nil {
+		streamTransport = httpx.NewSafeTransport(defaultRequestTimeout)
+	}
 	streamClient := &http.Client{
+		Transport:     streamTransport,
 		CheckRedirect: c.httpClient.CheckRedirect,
 	}
 
@@ -736,6 +746,7 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 		return errors.New("导出 JSON 格式无效")
 	}
 
+	totalHeartbeats := 0
 	decodeDay := func() error {
 		var raw struct {
 			Date       string             `json:"date"`
@@ -746,6 +757,10 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 		}
 		if pr.read > maxDataDumpStreamBytes {
 			return errors.New("导出文件体积超出服务端安全上限")
+		}
+		totalHeartbeats += len(raw.Heartbeats)
+		if totalHeartbeats > maxDumpImportHeartbeats {
+			return fmt.Errorf("导出心跳总数超出服务端安全上限 (%d)", maxDumpImportHeartbeats)
 		}
 		hbs := make([]WakaHeartbeat, 0, len(raw.Heartbeats))
 		for _, it := range raw.Heartbeats {
@@ -760,7 +775,7 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 	}
 
 	if delim == '[' {
-		// Flat array of raw heartbeats fallback
+		// Flat array of raw heartbeats fallback (bounded in memory to prevent OOM).
 		byDate := make(map[string][]WakaHeartbeat)
 		order := make([]string, 0)
 		for dec.More() {
@@ -770,6 +785,10 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 			}
 			if pr.read > maxDataDumpStreamBytes {
 				return errors.New("导出文件体积超出服务端安全上限")
+			}
+			totalHeartbeats++
+			if totalHeartbeats > maxFlatArrayHeartbeats {
+				return fmt.Errorf("扁平数组格式导出记录数超出安全上限 (%d)", maxFlatArrayHeartbeats)
 			}
 			if hb, ok := convertRawHeartbeat(it); ok {
 				d := hb.Time.UTC().Format(dateLayout)
@@ -794,7 +813,7 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 		return errors.New("导出 JSON 根节点不是对象或数组")
 	}
 
-	// Stream object keys; process "days" array element-by-element while skipping all other keys cleanly.
+	// Stream object keys; process "days" array element-by-element while skipping all other keys without buffering.
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -818,9 +837,11 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 				return fmt.Errorf("read %s array end: %w", key, err)
 			}
 		} else {
-			var discard json.RawMessage
-			if err := dec.Decode(&discard); err != nil {
+			if err := skipJSONValue(dec, 0); err != nil {
 				return fmt.Errorf("skip dump field %q: %w", key, err)
+			}
+			if pr.read > maxDataDumpStreamBytes {
+				return errors.New("导出文件体积超出服务端安全上限")
 			}
 		}
 	}
@@ -828,4 +849,42 @@ func (c *HTTPWakaTimeClient) DownloadHeartbeatDump(
 		onProgress(pr.read, pr.total)
 	}
 	return nil
+}
+
+// skipJSONValue consumes one JSON value token-by-token without retaining it in memory.
+func skipJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxSkippedJSONDepth {
+		return errors.New("JSON 嵌套层级过深")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch d {
+	case '{':
+		for dec.More() {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+			if err := skipJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := skipJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	default:
+		return nil
+	}
 }

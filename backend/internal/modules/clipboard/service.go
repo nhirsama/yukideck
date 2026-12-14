@@ -285,9 +285,14 @@ func (s *Service) DeleteItem(ctx context.Context, userID, id int64, clientID str
 	return nil
 }
 
+const maxClipboardReorderIDs = 1000
+
 func (s *Service) ReorderItems(ctx context.Context, userID int64, in ReorderItemsInput) error {
 	if len(in.IDs) == 0 {
 		return nil
+	}
+	if len(in.IDs) > maxClipboardReorderIDs {
+		return httpx.BadRequest(fmt.Sprintf("单次最多排序 %d 条剪切板记录", maxClipboardReorderIDs))
 	}
 	now := s.nowFn()
 	if err := s.store.ReorderItems(ctx, userID, in.IDs, now); err != nil {

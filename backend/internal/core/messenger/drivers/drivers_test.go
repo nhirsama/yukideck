@@ -111,6 +111,7 @@ func TestWebhookDriverValidateAndMask(t *testing.T) {
 		{"plain http rejected", map[string]any{"url": "http://example.com/hook"}},
 		{"ftp scheme", map[string]any{"url": "ftp://example.com/hook"}},
 		{"url with space", map[string]any{"url": "https://example.com/a b"}},
+		{"too many placeholders", map[string]any{"url": "https://example.com/hook", "body_template": `{"a":"` + strings.Repeat("{{content}}", 40) + `"}`}},
 		{"bad method", map[string]any{"url": "https://example.com/hook", "method": "DELETE"}},
 		{"bad content type", map[string]any{"url": "https://example.com/hook", "content_type": "invalid/type/extra"}},
 		{"bad header line", map[string]any{"url": "https://example.com/hook", "headers": "NoColonHere"}},

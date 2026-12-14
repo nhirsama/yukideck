@@ -192,24 +192,20 @@ func (s *PGStore) ReorderItems(ctx context.Context, userID int64, ids []int64, n
 		return cmp.Compare(a.id, b.id)
 	})
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
+	orderedIDs := make([]int64, len(entries))
+	orders := make([]int32, len(entries))
+	for i, entry := range entries {
+		orderedIDs[i] = entry.id
+		orders[i] = entry.order
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	qtx := s.q.WithTx(tx)
-	for _, entry := range entries {
-		if err := qtx.UpdateItemSortOrder(ctx, sqlcgen.UpdateItemSortOrderParams{
-			ID:        entry.id,
-			UserID:    userID,
-			SortOrder: entry.order,
-			ExpiresAt: now,
-		}); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
+	_, err := s.pool.Exec(ctx, `
+		UPDATE clipboard_items AS c
+		SET sort_order = v.ord, updated_at = NOW()
+		FROM unnest($2::bigint[], $3::int[]) AS v(id, ord)
+		WHERE c.user_id = $1 AND c.id = v.id AND c.expires_at > $4`,
+		userID, orderedIDs, orders, now,
+	)
+	return err
 }
 
 func (s *PGStore) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {

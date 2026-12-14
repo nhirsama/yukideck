@@ -21,6 +21,11 @@ const (
 	defaultWebhookMethod      = http.MethodPost
 	defaultWebhookContentType = "application/json"
 	maxWebhookRedirects       = 5
+	maxWebhookURLLen          = 4096
+	maxWebhookRenderedURLLen  = 8192
+	maxWebhookBodyTemplateLen = 32 << 10 // 32 KiB
+	maxWebhookRenderedBodyLen = 256 << 10 // 256 KiB
+	maxWebhookPlaceholders    = 32
 )
 
 // WebhookDriver implements an outbound-only generic HTTPS Webhook channel.
@@ -172,6 +177,12 @@ func (d *WebhookDriver) ValidateAndMergeConfig(existingPlain, incoming map[strin
 	}
 
 	bodyTemplate := getString(incoming, "body_template")
+	if len(bodyTemplate) > maxWebhookBodyTemplateLen {
+		return nil, fmt.Errorf("请求体模板长度不能超过 %d KB", maxWebhookBodyTemplateLen/1024)
+	}
+	if countTemplatePlaceholders(bodyTemplate) > maxWebhookPlaceholders {
+		return nil, fmt.Errorf("请求体模板中占位符数量不能超过 %d 个", maxWebhookPlaceholders)
+	}
 	if bodyTemplate != "" && method != http.MethodGet && isJSONMediaType(mediaType) {
 		sample := renderTemplate(bodyTemplate, messenger.Message{
 			Title:   "sample title",
@@ -313,6 +324,12 @@ func (d *WebhookDriver) ParseInbound(_ context.Context, _ *http.Request, _ map[s
 // --- Webhook Helpers ---
 
 func validateWebhookURL(raw string) error {
+	if len(raw) > maxWebhookURLLen {
+		return fmt.Errorf("目标 URL 长度不能超过 %d 字节", maxWebhookURLLen)
+	}
+	if countTemplatePlaceholders(raw) > maxWebhookPlaceholders {
+		return fmt.Errorf("目标 URL 中占位符数量不能超过 %d 个", maxWebhookPlaceholders)
+	}
 	if strings.ContainsAny(raw, "\r\n ") {
 		return errors.New("目标 URL 不能包含空格或换行符")
 	}
@@ -330,29 +347,53 @@ func validateWebhookURL(raw string) error {
 	return nil
 }
 
+func countTemplatePlaceholders(s string) int {
+	return strings.Count(s, "{{title}}") +
+		strings.Count(s, "{{content}}") +
+		strings.Count(s, "{{text}}")
+}
+
 func hasTemplatePlaceholder(s string) bool {
-	return strings.Contains(s, "{{title}}") ||
-		strings.Contains(s, "{{content}}") ||
-		strings.Contains(s, "{{text}}")
+	return countTemplatePlaceholders(s) > 0
 }
 
 func buildWebhookURL(rawURL, method string, msg messenger.Message) (string, error) {
+	if len(rawURL) > maxWebhookURLLen {
+		return "", fmt.Errorf("目标 URL 长度超出安全上限 (%d 字节)", maxWebhookURLLen)
+	}
 	var finalURL string
 	if hasTemplatePlaceholder(rawURL) {
+		if countTemplatePlaceholders(rawURL) > maxWebhookPlaceholders {
+			return "", fmt.Errorf("目标 URL 占位符数量超出上限 (%d)", maxWebhookPlaceholders)
+		}
 		beforeFrag, frag, hasFrag := strings.Cut(rawURL, "#")
 		basePart, queryPart, hasQuery := strings.Cut(beforeFrag, "?")
-		renderedBase := renderTemplate(basePart, msg, url.PathEscape)
+		renderedBase, err := renderTemplateBounded(basePart, msg, url.PathEscape, maxWebhookRenderedURLLen)
+		if err != nil {
+			return "", err
+		}
 		var sb strings.Builder
 		sb.WriteString(renderedBase)
 		if hasQuery {
+			renderedQuery, err := renderTemplateBounded(queryPart, msg, url.QueryEscape, maxWebhookRenderedURLLen)
+			if err != nil {
+				return "", err
+			}
 			sb.WriteByte('?')
-			sb.WriteString(renderTemplate(queryPart, msg, url.QueryEscape))
+			sb.WriteString(renderedQuery)
 		}
 		if hasFrag {
+			renderedFrag, err := renderTemplateBounded(frag, msg, url.QueryEscape, maxWebhookRenderedURLLen)
+			if err != nil {
+				return "", err
+			}
 			sb.WriteByte('#')
-			sb.WriteString(renderTemplate(frag, msg, url.QueryEscape))
+			sb.WriteString(renderedFrag)
 		}
 		finalURL = sb.String()
+		if len(finalURL) > maxWebhookRenderedURLLen {
+			return "", fmt.Errorf("渲染后的目标 URL 长度超出安全上限 (%d 字节)", maxWebhookRenderedURLLen)
+		}
 		u, err := url.Parse(finalURL)
 		if err != nil || u.Host == "" {
 			return "", errors.New("渲染后的目标 URL 无效")
@@ -380,7 +421,11 @@ func buildWebhookURL(rawURL, method string, msg messenger.Message) (string, erro
 		}
 		u.RawQuery = q.Encode()
 	}
-	return u.String(), nil
+	finalURL = u.String()
+	if len(finalURL) > maxWebhookRenderedURLLen {
+		return "", fmt.Errorf("渲染后的目标 URL 长度超出安全上限 (%d 字节)", maxWebhookRenderedURLLen)
+	}
+	return finalURL, nil
 }
 
 func buildWebhookBody(contentType, bodyTemplate string, msg messenger.Message) ([]byte, error) {
@@ -391,28 +436,41 @@ func buildWebhookBody(contentType, bodyTemplate string, msg messenger.Message) (
 	mediaType = strings.ToLower(mediaType)
 
 	if bodyTemplate != "" {
+		if len(bodyTemplate) > maxWebhookBodyTemplateLen {
+			return nil, fmt.Errorf("请求体模板长度超出安全上限 (%d KB)", maxWebhookBodyTemplateLen/1024)
+		}
+		if countTemplatePlaceholders(bodyTemplate) > maxWebhookPlaceholders {
+			return nil, fmt.Errorf("请求体模板占位符数量超出上限 (%d)", maxWebhookPlaceholders)
+		}
+		var escapeFn func(string) string
 		switch {
 		case isJSONMediaType(mediaType):
-			rendered := renderTemplate(bodyTemplate, msg, escapeJSONStringInner)
-			return []byte(rendered), nil
+			escapeFn = escapeJSONStringInner
 		case mediaType == "application/x-www-form-urlencoded":
-			rendered := renderTemplate(bodyTemplate, msg, url.QueryEscape)
-			return []byte(rendered), nil
+			escapeFn = url.QueryEscape
 		default:
-			rendered := renderTemplate(bodyTemplate, msg, func(s string) string { return s })
-			return []byte(rendered), nil
+			escapeFn = func(s string) string { return s }
 		}
+		rendered, err := renderTemplateBounded(bodyTemplate, msg, escapeFn, maxWebhookRenderedBodyLen)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(rendered), nil
 	}
 
+	var out []byte
 	switch {
 	case isJSONMediaType(mediaType):
-		return json.Marshal(struct {
+		out, err = json.Marshal(struct {
 			Title   string `json:"title"`
 			Content string `json:"content"`
 		}{
 			Title:   msg.Title,
 			Content: msg.Content,
 		})
+		if err != nil {
+			return nil, err
+		}
 	case mediaType == "application/x-www-form-urlencoded":
 		vals := url.Values{}
 		if msg.Title != "" {
@@ -421,10 +479,39 @@ func buildWebhookBody(contentType, bodyTemplate string, msg messenger.Message) (
 		if msg.Content != "" {
 			vals.Set("content", msg.Content)
 		}
-		return []byte(vals.Encode()), nil
+		out = []byte(vals.Encode())
 	default:
-		return []byte(combineMessageText(msg)), nil
+		out = []byte(combineMessageText(msg))
 	}
+	if len(out) > maxWebhookRenderedBodyLen {
+		return nil, fmt.Errorf("渲染后的请求体大小超出安全上限 (%d KB)", maxWebhookRenderedBodyLen/1024)
+	}
+	return out, nil
+}
+
+func renderTemplateBounded(tmpl string, msg messenger.Message, escape func(string) string, maxOutBytes int) (string, error) {
+	combined := combineMessageText(msg)
+	titleEsc := escape(msg.Title)
+	contentEsc := escape(msg.Content)
+	textEsc := escape(combined)
+
+	// Predict exact expanded byte size before allocating to prevent multiplicative OOM.
+	cTitle := strings.Count(tmpl, "{{title}}")
+	cContent := strings.Count(tmpl, "{{content}}")
+	cText := strings.Count(tmpl, "{{text}}")
+	estLen := int64(len(tmpl)) +
+		int64(cTitle)*int64(len(titleEsc)-len("{{title}}")) +
+		int64(cContent)*int64(len(contentEsc)-len("{{content}}")) +
+		int64(cText)*int64(len(textEsc)-len("{{text}}"))
+	if estLen > int64(maxOutBytes) {
+		return "", fmt.Errorf("模板渲染结果超出服务器安全大小上限 (%d KB)", maxOutBytes/1024)
+	}
+	r := strings.NewReplacer(
+		"{{title}}", titleEsc,
+		"{{content}}", contentEsc,
+		"{{text}}", textEsc,
+	)
+	return r.Replace(tmpl), nil
 }
 
 func renderTemplate(tmpl string, msg messenger.Message, escape func(string) string) string {

@@ -119,7 +119,7 @@ func (p *RatesProvider) GetRates(ctx context.Context, forceRefresh bool) Exchang
 		if !forceRefresh && p.memCache.Source != "fallback" && age < ratesTTL {
 			return cloneRatesView(*p.memCache)
 		}
-		if forceRefresh && p.memCache.Source != "fallback" && now.Sub(p.lastFetchAttempt) < refreshCooldown {
+		if !p.lastFetchAttempt.IsZero() && now.Sub(p.lastFetchAttempt) < refreshCooldown {
 			return cloneRatesView(*p.memCache)
 		}
 	}

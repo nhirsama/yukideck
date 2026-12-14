@@ -13,15 +13,24 @@ import (
 	"yukideck/internal/core/messenger"
 )
 
+const plannerTestMaxPerHour = 10
+
 type Service struct {
-	store    Store
-	notifier messenger.Notifier
-	worker   *WakeupWorker
-	nowFunc  func() time.Time
+	store       Store
+	notifier    messenger.Notifier
+	worker      *WakeupWorker
+	nowFunc     func() time.Time
+	testLimiter *httpx.SlidingWindowLimiter
 }
 
 func NewService(store Store, notifier messenger.Notifier, worker *WakeupWorker) *Service {
-	return &Service{store: store, notifier: notifier, worker: worker, nowFunc: time.Now}
+	return &Service{
+		store:       store,
+		notifier:    notifier,
+		worker:      worker,
+		nowFunc:     time.Now,
+		testLimiter: httpx.NewSlidingWindowLimiter(2048),
+	}
 }
 
 func (s *Service) nowUTC() time.Time {
@@ -378,6 +387,9 @@ func (s *Service) ResumeItem(ctx context.Context, userID, id int64) (*ItemView, 
 }
 
 func (s *Service) TestItem(ctx context.Context, userID, id int64) error {
+	if s.testLimiter != nil && !s.testLimiter.Allow(fmt.Sprintf("test:%d", userID), plannerTestMaxPerHour, time.Hour) {
+		return httpx.TooManyRequests(fmt.Sprintf("手动测试推送过于频繁，请稍后再试（每小时最多 %d 次）", plannerTestMaxPerHour))
+	}
 	item, err := s.store.GetItem(ctx, userID, id)
 	if err != nil {
 		return httpx.Internal("查询事项失败", err)

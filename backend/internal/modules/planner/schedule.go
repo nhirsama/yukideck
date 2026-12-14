@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/6tail/lunar-go/calendar"
@@ -85,17 +86,27 @@ type TriggerPoint struct {
 	Offset       RemindOffset
 }
 
-var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+const maxRemindOffsets = 10
+
+var (
+	// Standard 5-field cron only (descriptors like @every 1s are disallowed to prevent sub-minute push floods).
+	cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+	tzCache    sync.Map // map[string]*time.Location
+)
 
 func LoadTimezone(tz string) (*time.Location, string, error) {
 	name := strings.TrimSpace(tz)
 	if name == "" {
 		name = "Asia/Shanghai"
 	}
+	if cached, ok := tzCache.Load(name); ok {
+		return cached.(*time.Location), name, nil
+	}
 	loc, err := time.LoadLocation(name)
 	if err != nil {
 		return nil, "", fmt.Errorf("无效时区 %q: %w", name, err)
 	}
+	tzCache.Store(name, loc)
 	return loc, name, nil
 }
 
@@ -209,7 +220,7 @@ func NormalizeOffsets(in []RemindOffset) ([]RemindOffset, error) {
 	if len(in) == 0 {
 		return []RemindOffset{}, nil
 	}
-	seen := make(map[string]struct{}, len(in))
+	seenMinutes := make(map[int]struct{}, len(in))
 	out := make([]RemindOffset, 0, len(in))
 	for _, o := range in {
 		unit := strings.ToLower(strings.TrimSpace(o.Unit))
@@ -226,12 +237,21 @@ func NormalizeOffsets(in []RemindOffset) ([]RemindOffset, error) {
 		if norm.Value == 0 {
 			norm.Unit = "minute"
 		}
-		k := norm.Key()
-		if _, dup := seen[k]; dup {
+		mins := norm.Value
+		switch norm.Unit {
+		case "hour":
+			mins = norm.Value * 60
+		case "day":
+			mins = norm.Value * 1440
+		}
+		if _, dup := seenMinutes[mins]; dup {
 			continue
 		}
-		seen[k] = struct{}{}
+		seenMinutes[mins] = struct{}{}
 		out = append(out, norm)
+		if len(out) > maxRemindOffsets {
+			return nil, fmt.Errorf("单个事项最多配置 %d 个提前提醒时间点", maxRemindOffsets)
+		}
 	}
 	return out, nil
 }

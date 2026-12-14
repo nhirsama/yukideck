@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -17,6 +18,7 @@ import (
 type Handler struct {
 	svc             *Service
 	jsonMaxBodyByte int64
+	proxySem        chan struct{}
 	logger          *slog.Logger
 }
 
@@ -24,7 +26,12 @@ func NewHandler(svc *Service, jsonMaxBodyBytes int64, logger *slog.Logger) *Hand
 	if jsonMaxBodyBytes <= 0 {
 		jsonMaxBodyBytes = 1 << 20
 	}
-	return &Handler{svc: svc, jsonMaxBodyByte: jsonMaxBodyBytes, logger: logger}
+	return &Handler{
+		svc:             svc,
+		jsonMaxBodyByte: jsonMaxBodyBytes,
+		proxySem:        make(chan struct{}, maxProxyUploadInFlight),
+		logger:          logger,
+	}
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
@@ -194,17 +201,31 @@ func (h *Handler) proxyUpload(w http.ResponseWriter, r *http.Request) error {
 		return httpx.Unauthorized("未登录")
 	}
 
+	select {
+	case h.proxySem <- struct{}{}:
+		defer func() { <-h.proxySem }()
+	default:
+		return httpx.TooManyRequests("当前服务器中转上传并发已达上限，请稍后重试")
+	}
+
 	// Enforce server-configured memory/bandwidth guardrail for proxy uploads.
 	maxBytes := h.svc.ProxyMaxBytes()
 	// Allow tiny multipart boundary overhead (+512KB) on the outer HTTP body, while still checking exact file bytes below.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(60 * time.Second))
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(512<<10))
 
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	parseErr := r.ParseMultipartForm(8 << 20)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	if parseErr != nil {
 		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		if errors.As(parseErr, &maxErr) {
 			return httpx.PayloadTooLarge(fmt.Sprintf("中转上传超出服务器安全上限 (%d MB)", h.svc.proxyMaxMB))
 		}
-		return httpx.BadRequest("解析上传表单失败: " + err.Error())
+		return httpx.BadRequest("解析上传表单失败: " + parseErr.Error())
 	}
 
 	file, header, err := r.FormFile("file")

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -196,17 +197,26 @@ func sanitizeNextPath(raw string) string {
 	return next
 }
 
+const (
+	oidcRateLimitPerMin = 30
+	usedStateMaxEntries = 2048
+	touchUsedMinInterval = time.Minute
+)
+
 type Service struct {
-	cfg          *config.Config
-	box          *crypto.Box
-	store        UserStore
-	apiKeys      APIKeyStore
-	permReg      *PermissionRegistry
-	knownModules map[string]struct{}
-	logger       *slog.Logger
-	provider     *oidc.Provider
-	oauthCfg     *oauth2.Config
-	verifier     *oidc.IDTokenVerifier
+	cfg           *config.Config
+	box           *crypto.Box
+	store         UserStore
+	apiKeys       APIKeyStore
+	permReg       *PermissionRegistry
+	knownModules  map[string]struct{}
+	logger        *slog.Logger
+	provider      *oidc.Provider
+	oauthCfg      *oauth2.Config
+	verifier      *oidc.IDTokenVerifier
+	oidcLimiter   *httpx.SlidingWindowLimiter
+	usedStatesMu  sync.Mutex
+	usedStates    map[string]int64
 }
 
 func Migrations() fs.FS {
@@ -247,27 +257,31 @@ func NewService(
 	verifier := provider.Verifier(&oidc.Config{ClientID: cfg.OIDCClientID})
 
 	return &Service{
-		cfg:      cfg,
-		box:      box,
-		store:    store,
-		apiKeys:  apiKeys,
-		permReg:  NewPermissionRegistry(),
-		logger:   logger,
-		provider: provider,
-		oauthCfg: oauthCfg,
-		verifier: verifier,
+		cfg:         cfg,
+		box:         box,
+		store:       store,
+		apiKeys:     apiKeys,
+		permReg:     NewPermissionRegistry(),
+		logger:      logger,
+		provider:    provider,
+		oauthCfg:    oauthCfg,
+		verifier:    verifier,
+		oidcLimiter: httpx.NewSlidingWindowLimiter(2048),
+		usedStates:  make(map[string]int64),
 	}, nil
 }
 
 // NewTestService creates a Service without performing OIDC network discovery (for unit tests).
 func NewTestService(cfg *config.Config, box *crypto.Box, store UserStore, apiKeys APIKeyStore, logger *slog.Logger) *Service {
 	return &Service{
-		cfg:     cfg,
-		box:     box,
-		store:   store,
-		apiKeys: apiKeys,
-		permReg: NewPermissionRegistry(),
-		logger:  logger,
+		cfg:         cfg,
+		box:         box,
+		store:       store,
+		apiKeys:     apiKeys,
+		permReg:     NewPermissionRegistry(),
+		logger:      logger,
+		oidcLimiter: httpx.NewSlidingWindowLimiter(2048),
+		usedStates:  make(map[string]int64),
 	}
 }
 
@@ -321,6 +335,9 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) error {
 	if s.oauthCfg == nil {
 		return httpx.Internal("OIDC 未初始化", nil)
 	}
+	if s.oidcLimiter != nil && !s.oidcLimiter.Allow("login:"+httpx.ClientIP(r), oidcRateLimitPerMin, time.Minute) {
+		return httpx.TooManyRequests("登录请求过于频繁，请稍后再试")
+	}
 	state, err := crypto.RandomToken(24)
 	if err != nil {
 		return httpx.Internal("生成 OIDC state 失败", err)
@@ -348,6 +365,9 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) error {
 	if s.oauthCfg == nil || s.verifier == nil {
 		return httpx.Internal("OIDC 未初始化", nil)
 	}
+	if s.oidcLimiter != nil && !s.oidcLimiter.Allow("callback:"+httpx.ClientIP(r), oidcRateLimitPerMin, time.Minute) {
+		return httpx.TooManyRequests("回调请求过于频繁，请稍后再试")
+	}
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		return httpx.Unauthorized("OIDC 授权失败: " + errParam)
 	}
@@ -365,8 +385,11 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) error {
 	if err := s.decodeSigned(stateCookie.Value, &sp); err != nil || sp.Exp < time.Now().Unix() || !crypto.ConstantTimeEqual(sp.State, state) {
 		return httpx.Unauthorized("OIDC state 校验失败")
 	}
-	// Clear one-time state cookie
+	// Clear one-time state cookie and prevent replay of the stateless cookie within its 10m validity window.
 	http.SetCookie(w, s.buildCookie(stateCookieName, "", -1))
+	if !s.consumeStateOnce(sp.State, sp.Exp) {
+		return httpx.Unauthorized("OIDC state 已失效，请重新登录")
+	}
 
 	exchangeCtx, cancel := context.WithTimeout(r.Context(), s.cfg.ExternalHTTPTimeout)
 	defer cancel()
@@ -739,4 +762,32 @@ func (c oidcUserClaims) resolveAvatarURL() string {
 		}
 	}
 	return ""
+}
+
+func (s *Service) consumeStateOnce(state string, expUnix int64) bool {
+	if s.usedStates == nil {
+		return true
+	}
+	nowUnix := time.Now().Unix()
+	s.usedStatesMu.Lock()
+	defer s.usedStatesMu.Unlock()
+
+	if _, alreadyUsed := s.usedStates[state]; alreadyUsed {
+		return false
+	}
+	if len(s.usedStates) >= usedStateMaxEntries {
+		for k, exp := range s.usedStates {
+			if exp < nowUnix {
+				delete(s.usedStates, k)
+			}
+		}
+		if len(s.usedStates) >= usedStateMaxEntries {
+			for k := range s.usedStates {
+				delete(s.usedStates, k)
+				break
+			}
+		}
+	}
+	s.usedStates[state] = expUnix
+	return true
 }

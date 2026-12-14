@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,8 @@ import (
 )
 
 const telegramSecretHeader = "X-Telegram-Bot-Api-Secret-Token"
+
+var telegramTokenPattern = regexp.MustCompile(`^\d+:[A-Za-z0-9_-]+$`)
 
 // TelegramDriver implements both outbound and inbound capabilities for a user's own Telegram Bot.
 type TelegramDriver struct {
@@ -59,7 +62,7 @@ func (d *TelegramDriver) ValidateAndMergeConfig(existingPlain, incoming map[stri
 	if botToken == "" {
 		return nil, errors.New("请填写 Telegram Bot Token")
 	}
-	if !strings.Contains(botToken, ":") {
+	if !telegramTokenPattern.MatchString(botToken) {
 		return nil, errors.New("Telegram Bot Token 格式无效")
 	}
 	if chatID == "" {
@@ -131,11 +134,12 @@ func (d *TelegramDriver) TeardownInbound(ctx context.Context, cfg map[string]any
 }
 
 func (d *TelegramDriver) ParseInbound(ctx context.Context, r *http.Request, cfg map[string]any, secret string) (*messenger.IncomingEvent, error) {
-	if secret != "" {
-		gotSecret := r.Header.Get(telegramSecretHeader)
-		if !crypto.ConstantTimeEqual(gotSecret, secret) {
-			return nil, messenger.ErrUnauthorizedWebhook
-		}
+	if secret == "" {
+		return nil, messenger.ErrUnauthorizedWebhook
+	}
+	gotSecret := r.Header.Get(telegramSecretHeader)
+	if !crypto.ConstantTimeEqual(gotSecret, secret) {
+		return nil, messenger.ErrUnauthorizedWebhook
 	}
 
 	var update struct {

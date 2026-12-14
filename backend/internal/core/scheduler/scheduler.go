@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -65,7 +66,15 @@ func (e *Engine) Upsert(key, cronExpr, timezone string, fn JobFunc) error {
 		}
 	}
 
+	var running atomic.Bool
 	wrapped := func() {
+		if !running.CompareAndSwap(false, true) {
+			if e.logger != nil {
+				e.logger.Warn("scheduled job skipped because previous run is still active", "key", key)
+			}
+			return
+		}
+		defer running.Store(false)
 		defer func() {
 			if rec := recover(); rec != nil && e.logger != nil {
 				e.logger.Error("scheduled job panicked", "key", key, "panic", rec)

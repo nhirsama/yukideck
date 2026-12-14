@@ -3,6 +3,7 @@ package screen_time
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"yukideck/internal/config"
 	"yukideck/internal/core/auth"
 	"yukideck/internal/core/crypto"
+	"yukideck/internal/core/httpx"
 )
 
 // --- In-memory test store ---
@@ -414,7 +416,7 @@ func (c *mockWakaClient) GetDurations(_ context.Context, _, _, date, _ string) (
 func TestHTTPWakaTimeClientAuthAndErrorsAndRedirectGuard(t *testing.T) {
 	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("waka_secret_123"))
 
-	otherHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	otherHost := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			t.Errorf("Authorization header leaked across hosts on redirect: %q", r.Header.Get("Authorization"))
 		}
@@ -422,7 +424,7 @@ func TestHTTPWakaTimeClientAuthAndErrorsAndRedirectGuard(t *testing.T) {
 	}))
 	defer otherHost.Close()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/users/current":
 			if r.Header.Get("Authorization") != expectedAuth {
@@ -468,7 +470,17 @@ func TestHTTPWakaTimeClientAuthAndErrorsAndRedirectGuard(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Default production client must block loopback SSRF before connecting.
+	prodClient := NewHTTPWakaTimeClient(5 * time.Second)
+	if _, err := prodClient.GetCurrentUser(context.Background(), srv.URL+"/api/v1", "waka_secret_123"); err == nil || !errors.Is(err, httpx.ErrBlockedAddress) {
+		t.Fatalf("expected production client to block loopback SSRF, got %v", err)
+	}
+
+	// Test client keeps production CheckRedirect while trusting ephemeral local TLS certs.
 	client := NewHTTPWakaTimeClient(5 * time.Second)
+	client.httpClient.Transport = &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
 
 	// 1. Valid auth & endpoints
 	u, err := client.GetCurrentUser(context.Background(), srv.URL+"/api/v1", "waka_secret_123")
@@ -920,7 +932,7 @@ func TestHistoryImportFullAndGapModesAndHeartbeatAggregation(t *testing.T) {
 
 func TestHTTPWakaTimeClientDownloadHeartbeatDumpStreamingAndAuthIsolation(t *testing.T) {
 	var dumpAuthHeader string
-	dumpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dumpSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dumpAuthHeader = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -955,12 +967,21 @@ func TestHTTPWakaTimeClientDownloadHeartbeatDumpStreamingAndAuthIsolation(t *tes
 	defer dumpSrv.Close()
 
 	// Base URL is a different host than dumpSrv (simulating pre-signed S3/GCS URL)
-	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apiSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer apiSrv.Close()
 
+	// Default production client must block loopback download_url SSRF.
+	prodClient := NewHTTPWakaTimeClient(5 * time.Second)
+	if err := prodClient.DownloadHeartbeatDump(context.Background(), dumpSrv.URL+"/export.json", apiSrv.URL, "waka_tok_secret", nil, func(WakaHeartbeatDumpDay) error { return nil }); err == nil || !errors.Is(err, httpx.ErrBlockedAddress) {
+		t.Fatalf("expected production DownloadHeartbeatDump to block loopback SSRF, got %v", err)
+	}
+
 	client := NewHTTPWakaTimeClient(5 * time.Second)
+	client.httpClient.Transport = &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
 	var seenDays []WakaHeartbeatDumpDay
 	var lastBytes int64
 	err := client.DownloadHeartbeatDump(
@@ -991,5 +1012,25 @@ func TestHTTPWakaTimeClientDownloadHeartbeatDumpStreamingAndAuthIsolation(t *tes
 	hb := seenDays[0].Heartbeats[0]
 	if hb.Project != "yukideck" || hb.Language != "Go" || hb.Editor != "VS Code" || hb.OS != "Linux" || hb.MachineNameID != "m-1" {
 		t.Fatalf("unexpected parsed heartbeat: %+v", hb)
+	}
+}
+
+func TestScreenTimeSecurityGuardrails(t *testing.T) {
+	// 1. Unbounded multi-millennium date span must be rejected before GetTrends loops.
+	box, _ := crypto.NewBox(bytes.Repeat([]byte{0x55}, 32))
+	svc := NewService(newMemStore(), box, nil, nil)
+	if _, err := svc.GetTrends(context.Background(), 1, "Asia/Shanghai", "0001-01-01", "9999-12-31", "day", "", 5); err == nil {
+		t.Fatalf("expected huge date range to be rejected")
+	}
+
+	// 2. Huge single duration is clamped to 24h in SplitDurationIntoHours.
+	var buckets [24]float64
+	SplitDurationIntoHours(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 1e12, time.UTC, &buckets)
+	var sum float64
+	for _, b := range buckets {
+		sum += b
+	}
+	if sum != maxSingleDurationSeconds {
+		t.Fatalf("expected clamped duration sum %d, got %v", maxSingleDurationSeconds, sum)
 	}
 }

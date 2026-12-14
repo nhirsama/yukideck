@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -260,28 +261,30 @@ func buildSortedReorderEntries(ids []int64) []reorderEntry {
 	return entries
 }
 
+const maxAssetsReorderIDs = 1000
+
 func (s *PGStore) ReorderCategories(ctx context.Context, userID int64, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	if len(ids) > maxAssetsReorderIDs {
+		return httpx.BadRequest(fmt.Sprintf("单次最多排序 %d 个分类", maxAssetsReorderIDs))
+	}
 	entries := buildSortedReorderEntries(ids)
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return httpx.Internal("开启排序事务失败", err)
+	orderedIDs := make([]int64, len(entries))
+	orders := make([]int32, len(entries))
+	for i, e := range entries {
+		orderedIDs[i] = e.id
+		orders[i] = e.order
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	qtx := s.q.WithTx(tx)
-	for _, entry := range entries {
-		if err := qtx.UpdateCategorySortOrder(ctx, sqlcgen.UpdateCategorySortOrderParams{
-			UserID:    userID,
-			ID:        entry.id,
-			SortOrder: entry.order,
-		}); err != nil {
-			return httpx.Internal("更新分类排序失败", err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return httpx.Internal("提交分类排序失败", err)
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE assets_categories AS c
+		SET sort_order = v.ord, updated_at = NOW()
+		FROM unnest($2::bigint[], $3::int[]) AS v(id, ord)
+		WHERE c.user_id = $1 AND c.id = v.id`,
+		userID, orderedIDs, orders,
+	); err != nil {
+		return httpx.Internal("更新分类排序失败", err)
 	}
 	return nil
 }
@@ -569,24 +572,24 @@ func (s *PGStore) ReorderItems(ctx context.Context, userID int64, ids []int64) e
 	if len(ids) == 0 {
 		return nil
 	}
+	if len(ids) > maxAssetsReorderIDs {
+		return httpx.BadRequest(fmt.Sprintf("单次最多排序 %d 个物品", maxAssetsReorderIDs))
+	}
 	entries := buildSortedReorderEntries(ids)
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return httpx.Internal("开启排序事务失败", err)
+	orderedIDs := make([]int64, len(entries))
+	orders := make([]int32, len(entries))
+	for i, e := range entries {
+		orderedIDs[i] = e.id
+		orders[i] = e.order
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	qtx := s.q.WithTx(tx)
-	for _, entry := range entries {
-		if err := qtx.UpdateItemSortOrder(ctx, sqlcgen.UpdateItemSortOrderParams{
-			UserID:    userID,
-			ID:        entry.id,
-			SortOrder: entry.order,
-		}); err != nil {
-			return httpx.Internal("更新物品排序失败", err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return httpx.Internal("提交排序事务失败", err)
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE assets_items AS it
+		SET sort_order = v.ord, updated_at = NOW()
+		FROM unnest($2::bigint[], $3::int[]) AS v(id, ord)
+		WHERE it.user_id = $1 AND it.id = v.id`,
+		userID, orderedIDs, orders,
+	); err != nil {
+		return httpx.Internal("更新物品排序失败", err)
 	}
 	return nil
 }

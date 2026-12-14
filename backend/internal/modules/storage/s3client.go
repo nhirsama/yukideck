@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -15,6 +14,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+
+	"yukideck/internal/core/httpx"
 )
 
 type S3Object struct {
@@ -64,7 +65,7 @@ func NewAWSS3Bucket(cfg PlainConfig, timeout time.Duration) (Bucket, error) {
 	awsCfg := aws.Config{
 		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, ""),
-		HTTPClient:  &http.Client{Timeout: timeout},
+		HTTPClient:  httpx.NewSafeHTTPClient(timeout, httpx.CheckHTTPSRedirect),
 	}
 
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {

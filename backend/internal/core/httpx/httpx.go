@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -109,13 +112,26 @@ func WriteError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err
 }
 
 // DecodeJSON reads a bounded JSON body (server memory guardrail) into dst.
+// It enforces a short per-request read deadline and rejects form/text Content-Types
+// to mitigate slow-POST DoS and simple cross-site HTML form CSRF.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
 	if maxBytes <= 0 {
 		maxBytes = 1 << 20
 	}
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return BadRequest("Content-Type 格式无效")
+		}
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+			return BadRequest("请求 Content-Type 必须为 application/json")
+		}
+	}
 	if r.ContentLength > maxBytes {
 		return PayloadTooLarge("请求体超出服务器允许大小上限")
 	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Second))
 	reader := http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(reader)
 	if err := dec.Decode(dst); err != nil {
@@ -131,7 +147,34 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any)
 	return nil
 }
 
-// CORSMiddleware supports separated frontend/backend deployments with credentialed requests.
+// ClientIP extracts the remote IP without trusting spoofable forwarding headers.
+func ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSameOriginHost(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || reqHost == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+// CORSMiddleware supports separated frontend/backend deployments with credentialed requests
+// and blocks cross-origin mutating browser requests from untrusted origins (CSRF defense-in-depth).
 func CORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
@@ -145,12 +188,16 @@ func CORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
 			if origin != "" {
-				if _, ok := allowed[origin]; ok {
+				_, isAllowed := allowed[origin]
+				if isAllowed {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Vary", "Origin")
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
 					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+				} else if isMutatingMethod(r.Method) && !isSameOriginHost(origin, r.Host) {
+					WriteError(w, r, nil, Forbidden("跨站请求来源未获授权"))
+					return
 				}
 			}
 			if r.Method == http.MethodOptions {

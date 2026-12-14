@@ -47,6 +47,12 @@ type qrLoginSession struct {
 	cancel    context.CancelFunc
 }
 
+const (
+	mijiaQRMaxPerHour        = 15
+	mijiaIconProxyMaxPerMin  = 60
+	mijiaIconBytesCacheLimit = 128
+)
+
 type Service struct {
 	store     Store
 	box       *crypto.Box
@@ -68,6 +74,8 @@ type Service struct {
 
 	iconBytesMu    sync.RWMutex
 	iconBytesCache map[string]cachedIconBytes
+
+	rateLimiter *httpx.SlidingWindowLimiter
 }
 
 type cachedIconBytes struct {
@@ -91,6 +99,7 @@ func NewService(store Store, box *crypto.Box, client CloudClient, notifier messe
 		qrActiveUser:   make(map[int64]string),
 		importStates:   make(map[int64]*HistoryImportStatus),
 		iconBytesCache: make(map[string]cachedIconBytes),
+		rateLimiter:    httpx.NewSlidingWindowLimiter(2048),
 	}
 }
 
@@ -99,6 +108,15 @@ func (s *Service) lockUser(userID int64) func() {
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
+}
+
+func (s *Service) tryLockUser(userID int64) (func(), bool) {
+	v, _ := s.userLocks.LoadOrStore(userID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	if !mu.TryLock() {
+		return nil, false
+	}
+	return mu.Unlock, true
 }
 
 func normalizeCountry(c string) string {
@@ -175,6 +193,9 @@ func maskXiaomiUID(uid string) string {
 }
 
 func (s *Service) StartQRLogin(ctx context.Context, userID int64, req StartQRLoginRequest) (StartQRLoginResponse, error) {
+	if s.rateLimiter != nil && !s.rateLimiter.Allow(fmt.Sprintf("qr:%d", userID), mijiaQRMaxPerHour, time.Hour) {
+		return StartQRLoginResponse{}, httpx.TooManyRequests(fmt.Sprintf("获取登录二维码过于频繁，请稍后再试（每小时最多 %d 次）", mijiaQRMaxPerHour))
+	}
 	country := normalizeCountry(req.Country)
 	if country == "" {
 		return StartQRLoginResponse{}, httpx.BadRequest("不支持的区域代码，仅支持 cn / sg / de / us / ru")
@@ -215,6 +236,7 @@ func (s *Service) StartQRLogin(ctx context.Context, userID int64, req StartQRLog
 	if prevID, ok := s.qrActiveUser[userID]; ok {
 		if prev, exists := s.qrByID[prevID]; exists && prev.status == "pending" {
 			prev.status = "cancelled"
+			prev.expiresAt = s.now()
 			prev.cancel()
 		}
 	}
@@ -359,14 +381,15 @@ func (s *Service) CancelQRLogin(userID int64, sessionID string) {
 	}
 	if sess.status == "pending" {
 		sess.status = "cancelled"
+		sess.expiresAt = s.now()
 		sess.cancel()
 	}
 }
 
 func (s *Service) pruneExpiredQRSessionsLocked() {
-	cutoff := s.now().Add(-15 * time.Minute)
+	cutoff := s.now().Add(-time.Minute)
 	for id, sess := range s.qrByID {
-		if sess.expiresAt.Before(cutoff) && sess.status != "pending" {
+		if sess.status != "pending" && sess.expiresAt.Before(cutoff) {
 			delete(s.qrByID, id)
 		}
 	}
@@ -950,7 +973,11 @@ func (s *Service) RunCollectJob(ctx context.Context) error {
 			continue
 		}
 
-		unlock := s.lockUser(acc.UserID)
+		// Non-blocking lock so a user running a long history import never starves other users' polling.
+		unlock, locked := s.tryLockUser(acc.UserID)
+		if !locked {
+			continue
+		}
 		freshAcc, _ := s.store.GetAccount(ctx, acc.UserID)
 		if freshAcc != nil && freshAcc.CredentialsEnc != "" && freshAcc.Status != "auth_error" && freshAcc.Status != "disconnected" {
 			dirty := false
@@ -1002,7 +1029,10 @@ func (s *Service) RunDailySyncAndArchiveJob(ctx context.Context) error {
 	}
 	for i := range accounts {
 		acc := accounts[i]
-		unlock := s.lockUser(acc.UserID)
+		unlock, locked := s.tryLockUser(acc.UserID)
+		if !locked {
+			continue
+		}
 		freshAcc, _ := s.store.GetAccount(ctx, acc.UserID)
 		if freshAcc != nil && freshAcc.CredentialsEnc != "" && freshAcc.Status != "auth_error" && freshAcc.Status != "disconnected" {
 			now := s.now().UTC()
@@ -1535,8 +1565,11 @@ func (s *Service) GetConsumables(ctx context.Context, userID int64) (Consumables
 }
 
 func (s *Service) ProxyDeviceIcon(ctx context.Context, userID int64, model string) ([]byte, string, error) {
+	if s.rateLimiter != nil && !s.rateLimiter.Allow(fmt.Sprintf("icon:%d", userID), mijiaIconProxyMaxPerMin, time.Minute) {
+		return nil, "", httpx.TooManyRequests("请求设备图标过于频繁，请稍后再试")
+	}
 	model = strings.TrimSpace(model)
-	if model == "" || strings.Contains(model, "/") || strings.Contains(model, "..") {
+	if model == "" || len(model) > 128 || strings.Contains(model, "/") || strings.Contains(model, "..") {
 		return nil, "", httpx.BadRequest("无效的设备型号")
 	}
 	s.iconBytesMu.RLock()
@@ -1559,6 +1592,20 @@ func (s *Service) ProxyDeviceIcon(ctx context.Context, userID int64, model strin
 		return nil, "", httpx.NotFound("拉取官方产品图标失败")
 	}
 	s.iconBytesMu.Lock()
+	if len(s.iconBytesCache) >= mijiaIconBytesCacheLimit {
+		now := s.now()
+		for k, v := range s.iconBytesCache {
+			if now.Sub(v.fetchedAt) >= 24*time.Hour {
+				delete(s.iconBytesCache, k)
+			}
+		}
+		if len(s.iconBytesCache) >= mijiaIconBytesCacheLimit {
+			for k := range s.iconBytesCache {
+				delete(s.iconBytesCache, k)
+				break
+			}
+		}
+	}
 	s.iconBytesCache[model] = cachedIconBytes{data: data, contentType: ct, fetchedAt: s.now()}
 	s.iconBytesMu.Unlock()
 	return data, ct, nil

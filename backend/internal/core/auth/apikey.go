@@ -442,7 +442,9 @@ func (s *Service) authenticateAPIKey(ctx context.Context, rawKey string) (*Princ
 	if user == nil {
 		return nil, httpx.Unauthorized("用户不存在")
 	}
-	_ = s.apiKeys.TouchUsed(ctx, rec.ID)
+	if rec.LastUsedAt == nil || time.Since(*rec.LastUsedAt) >= touchUsedMinInterval {
+		_ = s.apiKeys.TouchUsed(ctx, rec.ID)
+	}
 	return &Principal{
 		User:       user,
 		Kind:       PrincipalAPIKey,

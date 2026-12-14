@@ -104,11 +104,15 @@ func (s *Service) Ingest(ctx context.Context, userID int64, req IngestRequest) (
 			lastAt = firstAt
 		}
 
-		cleanTools := make(map[string]int32, len(sl.ToolCalls))
+		const maxToolCallsPerSlice = 100
+		cleanTools := make(map[string]int32, min(len(sl.ToolCalls), maxToolCallsPerSlice))
 		var toolSum int32
 		for name, cnt := range sl.ToolCalls {
 			n := truncateStr(strings.TrimSpace(name), 120)
 			if n == "" || cnt <= 0 {
+				continue
+			}
+			if _, exists := cleanTools[n]; !exists && len(cleanTools) >= maxToolCallsPerSlice {
 				continue
 			}
 			cleanTools[n] += cnt

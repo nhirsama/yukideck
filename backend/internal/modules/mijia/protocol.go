@@ -21,6 +21,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"yukideck/internal/core/httpx"
+)
+
+const (
+	mijiaMaxSpecCacheEntries = 512
+	mijiaMaxIconCacheEntries = 512
 )
 
 const (
@@ -908,6 +915,12 @@ func (c *HTTPMijiaClient) FetchMIoTSpec(ctx context.Context, specType string) (*
 		}
 	}
 	c.specMu.Lock()
+	if len(c.specCache) >= mijiaMaxSpecCacheEntries {
+		for k := range c.specCache {
+			delete(c.specCache, k)
+			break
+		}
+	}
 	c.specCache[specType] = cachedSpec{doc: doc, fetchedAt: time.Now()}
 	c.specMu.Unlock()
 	return doc, nil
@@ -949,25 +962,47 @@ func (c *HTTPMijiaClient) FetchProductIconURL(ctx context.Context, model string)
 	found = strings.ReplaceAll(found, `\u0026`, "&")
 	found = strings.ReplaceAll(found, "&amp;", "&")
 	c.iconMu.Lock()
+	if len(c.iconCache) >= mijiaMaxIconCacheEntries {
+		for k := range c.iconCache {
+			delete(c.iconCache, k)
+			break
+		}
+	}
 	c.iconCache[model] = cachedIconURL{url: found, fetchedAt: time.Now()}
 	c.iconMu.Unlock()
 	return found, nil
 }
 
+func isAllowedIconHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasSuffix(h, ".xiaomi.com") ||
+		strings.HasSuffix(h, ".mi-img.com") ||
+		strings.HasSuffix(h, ".appmifile.com") ||
+		strings.HasSuffix(h, ".mi.com")
+}
+
 func (c *HTTPMijiaClient) DownloadIcon(ctx context.Context, iconURL string) ([]byte, string, error) {
 	parsed, err := url.Parse(iconURL)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") {
 		return nil, "", errors.New("invalid icon url")
 	}
-	host := strings.ToLower(parsed.Hostname())
-	if !strings.HasSuffix(host, ".xiaomi.com") && !strings.HasSuffix(host, ".mi-img.com") && !strings.HasSuffix(host, ".appmifile.com") && !strings.HasSuffix(host, ".mi.com") {
+	if !isAllowedIconHost(parsed.Hostname()) {
 		return nil, "", errors.New("icon host not allowed")
 	}
+	iconClient := httpx.NewSafeHTTPClient(10*time.Second, func(req *http.Request, via []*http.Request) error {
+		if err := httpx.CheckHTTPSRedirect(req, via); err != nil {
+			return err
+		}
+		if !isAllowedIconHost(req.URL.Hostname()) {
+			return errors.New("icon redirect host not allowed")
+		}
+		return nil
+	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, iconURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := iconClient.Do(req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -979,9 +1014,12 @@ func (c *HTTPMijiaClient) DownloadIcon(ctx context.Context, iconURL string) ([]b
 	if err != nil {
 		return nil, "", err
 	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "image/") {
 		ct = http.DetectContentType(data)
+		if !strings.HasPrefix(ct, "image/") {
+			return nil, "", errors.New("upstream icon is not an image")
+		}
 	}
 	return data, ct, nil
 }

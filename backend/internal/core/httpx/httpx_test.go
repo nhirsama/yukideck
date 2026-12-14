@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestDecodeJSONSizeGuardrail(t *testing.T) {
@@ -59,5 +60,56 @@ func TestCORSMiddleware(t *testing.T) {
 	var out map[string]bool
 	if err := json.Unmarshal(rec2.Body.Bytes(), &out); err != nil || !out["ok"] {
 		t.Fatalf("expected valid JSON response, got %q", rec2.Body.String())
+	}
+
+	// Cross-origin mutating request from disallowed origin must be blocked (CSRF guard)
+	reqPostEvil := httptest.NewRequest(http.MethodPost, "/api/v1/meta", bytes.NewBufferString(`{}`))
+	reqPostEvil.Host = "api.example.com"
+	reqPostEvil.Header.Set("Origin", "https://evil.example.com")
+	recPostEvil := httptest.NewRecorder()
+	handler.ServeHTTP(recPostEvil, reqPostEvil)
+	if recPostEvil.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST from disallowed origin, got %d", recPostEvil.Code)
+	}
+
+	// Same-origin POST (embedded deployment with empty allowlist) must be allowed
+	sameOriginMW := CORSMiddleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		JSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	reqSame := httptest.NewRequest(http.MethodPost, "/api/v1/meta", bytes.NewBufferString(`{}`))
+	reqSame.Host = "deck.example.com"
+	reqSame.Header.Set("Origin", "https://deck.example.com")
+	recSame := httptest.NewRecorder()
+	sameOriginMW.ServeHTTP(recSame, reqSame)
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin POST, got %d", recSame.Code)
+	}
+}
+
+func TestDecodeJSONRejectsFormCSRFContentType(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(`{"a":1}`))
+	req.Header.Set("Content-Type", "text/plain")
+	rec := httptest.NewRecorder()
+	var dst map[string]any
+	err := DecodeJSON(rec, req, 1024, &dst)
+	if err == nil {
+		t.Fatalf("expected text/plain to be rejected by DecodeJSON")
+	}
+}
+
+func TestSlidingWindowLimiter(t *testing.T) {
+	lim := NewSlidingWindowLimiter(2)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	lim.SetClock(func() time.Time { return now })
+
+	if !lim.Allow("u1", 2, time.Minute) || !lim.Allow("u1", 2, time.Minute) {
+		t.Fatalf("expected first 2 calls allowed")
+	}
+	if lim.Allow("u1", 2, time.Minute) {
+		t.Fatalf("expected 3rd call within window blocked")
+	}
+	now = now.Add(61 * time.Second)
+	if !lim.Allow("u1", 2, time.Minute) {
+		t.Fatalf("expected call allowed after window expiry")
 	}
 }

@@ -43,7 +43,16 @@ type Service struct {
 
 	historyMu   sync.Mutex
 	historyJobs map[int64]*HistoryImportStatus
+
+	testLimiter *httpx.SlidingWindowLimiter
 }
+
+const (
+	screenTimeTestMaxPerHour = 15
+	maxQueryDateSpanDays     = 366 * 5 // 5 years max per analytics request
+	maxSingleDurationSeconds = 86400   // 24h cap per duration block in hourly split
+	syncFailureBackoff       = 30 * time.Minute
+)
 
 func NewService(store Store, box *crypto.Box, client WakaTimeClient, logger *slog.Logger) *Service {
 	if client == nil {
@@ -61,6 +70,7 @@ func NewService(store Store, box *crypto.Box, client WakaTimeClient, logger *slo
 		asyncHistoryImport: true,
 		syncLocks:          make(map[int64]bool),
 		historyJobs:        make(map[int64]*HistoryImportStatus),
+		testLimiter:        httpx.NewSlidingWindowLimiter(2048),
 	}
 }
 
@@ -173,6 +183,9 @@ func (s *Service) GetConfig(ctx context.Context, userID int64) (ConfigView, erro
 }
 
 func (s *Service) TestConfig(ctx context.Context, userID int64, in TestConfigInput) (TestConfigResponse, error) {
+	if s.testLimiter != nil && !s.testLimiter.Allow(fmt.Sprintf("test:%d", userID), screenTimeTestMaxPerHour, time.Hour) {
+		return TestConfigResponse{}, httpx.TooManyRequests(fmt.Sprintf("测试连接过于频繁，请稍后再试（每小时最多 %d 次）", screenTimeTestMaxPerHour))
+	}
 	existing, err := s.store.GetConfig(ctx, userID)
 	if err != nil {
 		return TestConfigResponse{}, httpx.Internal("读取配置失败", err)
@@ -697,6 +710,14 @@ func (s *Service) recordSyncFailure(
 		errMsg = ErrRateLimited.Error()
 	}
 
+	nextSched := cfg.NextScheduledSyncAt
+	if status != "auth_error" {
+		backoffAt := attemptAt.Add(syncFailureBackoff)
+		if nextSched == nil || nextSched.Before(backoffAt) {
+			nextSched = &backoffAt
+		}
+	}
+
 	outcome := ConfigRecord{
 		UserID:              cfg.UserID,
 		WakaTimeUsername:    username,
@@ -706,7 +727,7 @@ func (s *Service) recordSyncFailure(
 		LastSyncedDate:      cfg.LastSyncedDate,
 		LastSyncStatus:      status,
 		LastSyncError:       errMsg,
-		NextScheduledSyncAt: cfg.NextScheduledSyncAt,
+		NextScheduledSyncAt: nextSched,
 	}
 	_, _ = s.store.UpdateSyncOutcome(ctx, outcome)
 
@@ -764,6 +785,9 @@ func (s *Service) resolveDateRange(ctx context.Context, userID int64, userTZ, st
 	}
 	if end.Before(start) {
 		return time.Time{}, time.Time{}, httpx.BadRequest("结束日期不能早于开始日期")
+	}
+	if int(end.Sub(start)/(24*time.Hour)) > maxQueryDateSpanDays || end.Year()-start.Year() > 6 {
+		return time.Time{}, time.Time{}, httpx.BadRequest(fmt.Sprintf("查询日期跨度不能超过 %d 天", maxQueryDateSpanDays))
 	}
 	return start, end, nil
 }
@@ -1210,6 +1234,9 @@ func (s *Service) GetBreakdowns(ctx context.Context, userID int64, userTZ, start
 func SplitDurationIntoHours(startedAt time.Time, durationSec float64, loc *time.Location, buckets *[24]float64) {
 	if durationSec <= 0 || loc == nil || buckets == nil {
 		return
+	}
+	if durationSec > maxSingleDurationSeconds {
+		durationSec = maxSingleDurationSeconds
 	}
 	cur := startedAt.In(loc)
 	end := cur.Add(time.Duration(durationSec * float64(time.Second)))

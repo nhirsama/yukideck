@@ -373,6 +373,10 @@ func parseQueryFilter(r *http.Request, defaultDays int) (QueryFilter, error) {
 	if !end.After(start) {
 		return QueryFilter{}, httpx.BadRequest("end 必须晚于 start")
 	}
+	const maxAIUsageSpan = 366 * 5 * 24 * time.Hour
+	if end.Sub(start) > maxAIUsageSpan || end.Year()-start.Year() > 6 {
+		return QueryFilter{}, httpx.BadRequest("查询时间跨度不能超过 5 年")
+	}
 
 	return QueryFilter{
 		Start:         start,

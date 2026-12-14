@@ -28,6 +28,7 @@ const (
 	smtpEncryptionSTARTTLS = "starttls"
 	smtpPortTLS            = "465"
 	smtpPortSTARTTLS       = "587"
+	maxSMTPRecipients      = 20
 )
 
 // SMTPDriver implements an outbound-only email notification channel using a user's own SMTP server.
@@ -195,6 +196,9 @@ func (d *SMTPDriver) ValidateAndMergeConfig(existingPlain, incoming map[string]a
 	if err != nil || len(toAddrs) == 0 {
 		return nil, errors.New("收件人邮箱格式无效（多个收件人请用逗号分隔）")
 	}
+	if len(toAddrs) > maxSMTPRecipients {
+		return nil, fmt.Errorf("单个 SMTP 渠道最多支持 %d 个收件人", maxSMTPRecipients)
+	}
 
 	subjectPrefix := getString(incoming, "subject_prefix")
 	if strings.ContainsAny(subjectPrefix, "\r\n") {
@@ -260,6 +264,9 @@ func (d *SMTPDriver) Send(ctx context.Context, cfg map[string]any, msg messenger
 	toAddrs, err := mail.ParseAddressList(toRaw)
 	if err != nil || len(toAddrs) == 0 {
 		return messenger.NewPermanentError(errors.New("收件人地址无效"))
+	}
+	if len(toAddrs) > maxSMTPRecipients {
+		return messenger.NewPermanentError(fmt.Errorf("收件人数量超出安全上限 (%d)", maxSMTPRecipients))
 	}
 
 	timeout := d.Timeout
