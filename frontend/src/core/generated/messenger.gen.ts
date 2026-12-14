@@ -10,6 +10,13 @@ export type Capability = string;
 export const CapOutbound: Capability = "outbound"; // Can send notifications/messages out
 export const CapInbound: Capability = "inbound"; // Can receive incoming commands/events
 /**
+ * ConfigFieldOption describes an allowed choice for a select-type config field.
+ */
+export interface ConfigFieldOption {
+  value: string;
+  label: string;
+}
+/**
  * ConfigField describes a driver configuration field so the frontend can render forms dynamically.
  */
 export interface ConfigField {
@@ -18,6 +25,11 @@ export interface ConfigField {
   placeholder: string;
   secret: boolean;
   required: boolean;
+  type?: 'text' | 'password' | 'select' | 'textarea';
+  default?: string;
+  options?: ConfigFieldOption[];
+  help?: string;
+  full_width?: boolean;
 }
 /**
  * DriverInfo exposes a driver's declared capabilities and config schema.

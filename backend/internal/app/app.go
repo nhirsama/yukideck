@@ -58,6 +58,8 @@ func New(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, logger *sl
 
 	driverReg := messenger.NewRegistry()
 	driverReg.Register(drivers.NewTelegramDriver(cfg.ExternalHTTPTimeout))
+	driverReg.Register(drivers.NewWebhookDriver(cfg.ExternalHTTPTimeout))
+	driverReg.Register(drivers.NewSMTPDriver(cfg.ExternalHTTPTimeout))
 
 	cmdBus := messenger.NewCommandBus()
 	msgSvc := messenger.NewService(

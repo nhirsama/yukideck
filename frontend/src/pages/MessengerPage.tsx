@@ -84,6 +84,25 @@ export function MessengerPage() {
   );
 }
 
+function CapabilityBadges({ outbound, inbound }: { outbound: boolean; inbound: boolean }) {
+  return (
+    <>
+      {outbound && (
+        <span className="yd-badge yd-badge-emerald">
+          <ArrowUpRight className="h-3 w-3" />
+          发送
+        </span>
+      )}
+      {inbound && (
+        <span className="yd-badge yd-badge-sky">
+          <ArrowDownLeft className="h-3 w-3" />
+          接收
+        </span>
+      )}
+    </>
+  );
+}
+
 function ChannelsSection() {
   const qc = useQueryClient();
   const { showToast } = useToast();
@@ -151,6 +170,7 @@ function ChannelsSection() {
 
       {editing && drivers.length > 0 && (
         <ChannelForm
+          key={editing === 'new' ? 'new' : editing.id}
           drivers={drivers}
           initial={editing === 'new' ? null : editing}
           onClose={() => setEditing(null)}
@@ -181,18 +201,7 @@ function ChannelsSection() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[13px] font-medium text-zinc-800 mr-0.5">{ch.name}</span>
                   <span className="yd-badge yd-badge-neutral font-mono">{ch.type}</span>
-                  {ch.enable_outbound && (
-                    <span className="yd-badge yd-badge-emerald">
-                      <ArrowUpRight className="h-3 w-3" />
-                      发送
-                    </span>
-                  )}
-                  {ch.enable_inbound && (
-                    <span className="yd-badge yd-badge-sky">
-                      <ArrowDownLeft className="h-3 w-3" />
-                      接收
-                    </span>
-                  )}
+                  <CapabilityBadges outbound={ch.enable_outbound} inbound={ch.enable_inbound} />
                   {ch.is_default_outbound && <span className="yd-badge yd-badge-dark">默认出站</span>}
                   {!ch.enabled && <span className="yd-badge yd-badge-amber">已停用</span>}
                 </div>
@@ -239,6 +248,20 @@ function ChannelsSection() {
   );
 }
 
+function initFieldsForDriver(d: DriverInfo, initial: Channel | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const f of d.fields) {
+    if (!f.secret && initial?.config?.[f.key] != null) {
+      out[f.key] = String(initial.config[f.key]);
+    } else if (!initial && f.default != null) {
+      out[f.key] = f.default;
+    } else {
+      out[f.key] = '';
+    }
+  }
+  return out;
+}
+
 function ChannelForm({
   drivers,
   initial,
@@ -260,18 +283,21 @@ function ChannelForm({
   const [enableInbound, setEnableInbound] = useState(initial ? initial.enable_inbound : supportsIn);
   const [isDefaultOutbound, setIsDefaultOutbound] = useState(initial?.is_default_outbound ?? true);
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
-  const [fields, setFields] = useState<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
-    for (const f of driver.fields) {
-      if (!f.secret && initial?.config?.[f.key] != null) {
-        out[f.key] = String(initial.config[f.key]);
-      } else {
-        out[f.key] = '';
-      }
-    }
-    return out;
-  });
+  const [fields, setFields] = useState<Record<string, string>>(() =>
+    initFieldsForDriver(driver, initial),
+  );
+  const [clearedSecrets, setClearedSecrets] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
+
+  const handleTypeChange = (nextType: string) => {
+    setType(nextType);
+    const nextDriver = drivers.find((d) => d.type === nextType) ?? drivers[0];
+    setEnableOutbound(nextDriver.capabilities.includes('outbound'));
+    setEnableInbound(nextDriver.capabilities.includes('inbound'));
+    setFields(initFieldsForDriver(nextDriver, null));
+    setClearedSecrets({});
+    setError('');
+  };
 
   const saveMut = useMutation({
     mutationFn: (payload: UpsertChannelPayload) =>
@@ -283,6 +309,13 @@ function ChannelForm({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const configPayload: Record<string, unknown> = { ...fields };
+    for (const [k, shouldClear] of Object.entries(clearedSecrets)) {
+      if (shouldClear) {
+        configPayload[k] = '';
+        configPayload[`clear_${k}`] = true;
+      }
+    }
     saveMut.mutate({
       type,
       name,
@@ -290,7 +323,7 @@ function ChannelForm({
       enable_inbound: supportsIn && enableInbound,
       is_default_outbound: supportsOut && enableOutbound && isDefaultOutbound,
       enabled,
-      config: fields,
+      config: configPayload,
     });
   };
 
@@ -313,10 +346,16 @@ function ChannelForm({
           <Select
             value={type}
             disabled={Boolean(initial)}
-            onChange={setType}
+            onChange={handleTypeChange}
             options={drivers.map((d) => ({
               value: d.type,
-              label: `${d.display_name} (${d.capabilities.join(' / ')})`,
+              label: d.display_name,
+              badge: (
+                <CapabilityBadges
+                  outbound={d.capabilities.includes('outbound')}
+                  inbound={d.capabilities.includes('inbound')}
+                />
+              ),
             }))}
             size="md"
             className="w-full"
@@ -330,28 +369,91 @@ function ChannelForm({
             required
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例如：我的 Telegram Bot"
+            placeholder={`例如：我的 ${driver.display_name}`}
             className="yd-input"
           />
         </label>
       </div>
 
+      {driver.description && (
+        <p className="text-xs text-zinc-500 leading-relaxed">{driver.description}</p>
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        {driver.fields.map((f) => (
-          <label key={f.key} className="block space-y-1.5">
-            <span className="yd-label">
-              {f.label} {f.secret && initial ? '（留空不变）' : ''}
-            </span>
-            <input
-              type={f.secret ? 'password' : 'text'}
-              required={f.required && !(f.secret && initial)}
-              value={fields[f.key] ?? ''}
-              onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
-              placeholder={f.placeholder}
-              className="yd-input"
-            />
-          </label>
-        ))}
+        {driver.fields.map((f) => {
+          const fieldType = f.type ?? (f.secret ? 'password' : 'text');
+          const hasSavedSecret = Boolean(initial?.config?.[`has_${f.key}`]);
+          const maskedPreview =
+            typeof initial?.config?.[`${f.key}_masked`] === 'string'
+              ? String(initial.config[`${f.key}_masked`])
+              : '';
+          const isCleared = Boolean(clearedSecrets[f.key]);
+          const spanClass = f.full_width ? 'sm:col-span-2' : '';
+
+          return (
+            <div key={f.key} className={`block space-y-1.5 ${spanClass}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="yd-label">
+                  {f.label}
+                  {f.secret && initial && hasSavedSecret && !isCleared ? '（留空不变）' : ''}
+                  {f.secret && initial && isCleared ? '（保存后将清空）' : ''}
+                </span>
+                {f.secret && !f.required && initial && hasSavedSecret && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setClearedSecrets((prev) => ({ ...prev, [f.key]: !prev[f.key] }))
+                    }
+                    className="text-[11px] text-zinc-500 hover:text-zinc-800 transition-colors cursor-pointer"
+                  >
+                    {isCleared ? '撤销清空' : '清空已保存值'}
+                  </button>
+                )}
+              </div>
+
+              {fieldType === 'select' && f.options ? (
+                <Select
+                  value={fields[f.key] ?? f.default ?? ''}
+                  onChange={(val) => setFields((prev) => ({ ...prev, [f.key]: val }))}
+                  options={f.options}
+                  size="md"
+                  className="w-full"
+                  ariaLabel={f.label}
+                />
+              ) : fieldType === 'textarea' ? (
+                <textarea
+                  rows={3}
+                  disabled={isCleared}
+                  required={f.required && !(f.secret && initial && hasSavedSecret)}
+                  value={fields[f.key] ?? ''}
+                  onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                  placeholder={
+                    f.secret && initial && hasSavedSecret && maskedPreview && !isCleared
+                      ? `已配置：\n${maskedPreview}\n留空保持不变，重新输入将覆盖`
+                      : f.placeholder
+                  }
+                  className="yd-input font-mono text-xs min-h-[84px] py-2 disabled:opacity-50"
+                />
+              ) : (
+                <input
+                  type={fieldType === 'password' ? 'password' : 'text'}
+                  disabled={isCleared}
+                  required={f.required && !(f.secret && initial && hasSavedSecret)}
+                  value={fields[f.key] ?? ''}
+                  onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                  placeholder={
+                    f.secret && initial && hasSavedSecret && maskedPreview && !isCleared
+                      ? `已配置 (${maskedPreview})，留空保持不变`
+                      : f.placeholder
+                  }
+                  className="yd-input disabled:opacity-50"
+                />
+              )}
+
+              {f.help && <p className="text-[11px] text-zinc-400 leading-relaxed">{f.help}</p>}
+            </div>
+          );
+        })}
       </div>
 
       <div className="flex flex-wrap gap-5 pt-1 text-xs text-zinc-700">

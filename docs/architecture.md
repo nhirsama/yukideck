@@ -181,7 +181,7 @@ flowchart LR
 
     subgraph Outbound["出站侧 (按 outbound 能力筛选)"]
         OutDispatch --> ChOut1["Telegram (outbound)"]
-        OutDispatch -.-> ChOut2["未来: Bark / Email / 飞书 / Webhook (outbound)"]
+        OutDispatch --> ChOut2["HTTP Webhook / SMTP (outbound)"]
     end
 
     CmdBus --> BizHandlers["各模块注册的指令/事件处理器"]

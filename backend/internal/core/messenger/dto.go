@@ -10,13 +10,24 @@ const (
 	CapInbound  Capability = "inbound"  // Can receive incoming commands/events
 )
 
+// ConfigFieldOption describes an allowed choice for a select-type config field.
+type ConfigFieldOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
 // ConfigField describes a driver configuration field so the frontend can render forms dynamically.
 type ConfigField struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Placeholder string `json:"placeholder"`
-	Secret      bool   `json:"secret"`
-	Required    bool   `json:"required"`
+	Key         string              `json:"key"`
+	Label       string              `json:"label"`
+	Placeholder string              `json:"placeholder"`
+	Secret      bool                `json:"secret"`
+	Required    bool                `json:"required"`
+	Type        string              `json:"type,omitempty" tstype:"'text' | 'password' | 'select' | 'textarea'"`
+	Default     string              `json:"default,omitempty"`
+	Options     []ConfigFieldOption `json:"options,omitempty"`
+	Help        string              `json:"help,omitempty"`
+	FullWidth   bool                `json:"full_width,omitempty"`
 }
 
 // DriverInfo exposes a driver's declared capabilities and config schema.

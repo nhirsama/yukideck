@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search } from 'lucide-react';
 
@@ -6,6 +6,7 @@ export interface SelectOption {
   value: string;
   label: string;
   description?: string;
+  badge?: ReactNode;
 }
 
 interface SelectProps {
@@ -199,8 +200,13 @@ export function Select({
             : 'border-zinc-200/90 text-zinc-800 hover:border-zinc-300/90'
         } ${className}`}
       >
-        <span className={`truncate ${selectedOption ? 'text-zinc-800' : 'text-zinc-400'}`}>
-          {selectedOption ? selectedOption.label : placeholder}
+        <span className="flex items-center gap-2 min-w-0 flex-1">
+          <span className={`truncate ${selectedOption ? 'text-zinc-800' : 'text-zinc-400'}`}>
+            {selectedOption ? selectedOption.label : placeholder}
+          </span>
+          {selectedOption?.badge && (
+            <span className="inline-flex items-center gap-1 shrink-0">{selectedOption.badge}</span>
+          )}
         </span>
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
@@ -269,7 +275,12 @@ export function Select({
                       }`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="truncate">{opt.label}</div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">{opt.label}</span>
+                          {opt.badge && (
+                            <span className="inline-flex items-center gap-1 shrink-0">{opt.badge}</span>
+                          )}
+                        </div>
                         {opt.description && (
                           <div className="truncate text-xs text-zinc-400">{opt.description}</div>
                         )}
