@@ -17,6 +17,7 @@ import (
 	"yukideck/internal/config"
 	"yukideck/internal/core/auth"
 	"yukideck/internal/core/crypto"
+	"yukideck/internal/core/httpx"
 	"yukideck/internal/core/messenger"
 	"yukideck/internal/core/messenger/drivers"
 )
@@ -909,5 +910,163 @@ func TestInboundSettingsDefaultRoutingAndSilentMode(t *testing.T) {
 		if c.ModuleID == "clipboard" {
 			t.Fatalf("expected disabled clipboard command hidden, got %+v", resp.Commands)
 		}
+	}
+}
+
+type stubAuthDriver struct {
+	driverType string
+	mu         sync.Mutex
+	sendErr    error
+}
+
+func (d *stubAuthDriver) Info() messenger.DriverInfo {
+	return messenger.DriverInfo{
+		Type:         d.driverType,
+		DisplayName:  d.driverType,
+		Capabilities: []messenger.Capability{messenger.CapOutbound},
+	}
+}
+
+func (d *stubAuthDriver) ValidateAndMergeConfig(_, incoming map[string]any) (map[string]any, error) {
+	if incoming == nil {
+		return map[string]any{}, nil
+	}
+	return incoming, nil
+}
+
+func (d *stubAuthDriver) MaskConfig(plain map[string]any) map[string]any { return plain }
+
+func (d *stubAuthDriver) Send(_ context.Context, _ map[string]any, _ messenger.Message) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sendErr
+}
+
+func (d *stubAuthDriver) SetupInbound(_ context.Context, _ map[string]any, _, _ string) error {
+	return messenger.ErrCapabilityUnsupported
+}
+
+func (d *stubAuthDriver) TeardownInbound(_ context.Context, _ map[string]any) error { return nil }
+
+func (d *stubAuthDriver) ParseInbound(_ context.Context, _ *http.Request, _ map[string]any, _ string) (*messenger.IncomingEvent, error) {
+	return nil, messenger.ErrCapabilityUnsupported
+}
+
+func TestChannelTestRateLimitAndAuthCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+	box, _ := crypto.NewBox(bytes.Repeat([]byte{0x44}, 32))
+	store := newMemStore()
+
+	smtpStub := &stubAuthDriver{driverType: "smtp"}
+	webhookStub := &stubAuthDriver{driverType: "webhook"}
+
+	reg := messenger.NewRegistry()
+	reg.Register(smtpStub)
+	reg.Register(webhookStub)
+
+	svc := messenger.NewService(store, reg, messenger.NewCommandBus(), box, "https://deck.example.com", 5*time.Second, nil)
+	svc.SetRetryBackoffs(nil)
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return now })
+
+	smtpCh, err := svc.CreateChannel(ctx, 1, messenger.UpsertChannelInput{
+		Type:              "smtp",
+		Name:              "My SMTP",
+		EnableOutbound:    true,
+		IsDefaultOutbound: true,
+		Enabled:           true,
+		Config:            map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("create smtp channel: %v", err)
+	}
+	webhookCh, err := svc.CreateChannel(ctx, 1, messenger.UpsertChannelInput{
+		Type:           "webhook",
+		Name:           "My Webhook",
+		EnableOutbound: true,
+		Enabled:        true,
+		Config:         map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("create webhook channel: %v", err)
+	}
+
+	// 1. Default SMTP test rate limit is 10/hour; 11th call returns 429 TooManyRequests.
+	for i := 0; i < 10; i++ {
+		if err := svc.TestChannel(ctx, 1, smtpCh.ID); err != nil {
+			t.Fatalf("smtp test #%d unexpectedly failed: %v", i+1, err)
+		}
+	}
+	err = svc.TestChannel(ctx, 1, smtpCh.ID)
+	var appErr *httpx.AppError
+	if !errors.As(err, &appErr) || appErr.Status != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 TooManyRequests on 11th SMTP test, got %v", err)
+	}
+
+	// Non-SMTP bucket is isolated from SMTP bucket.
+	if err := svc.TestChannel(ctx, 1, webhookCh.ID); err != nil {
+		t.Fatalf("webhook test should not be blocked by smtp limit: %v", err)
+	}
+
+	// Advancing clock past 1 hour restores SMTP test quota.
+	now = now.Add(61 * time.Minute)
+	if err := svc.TestChannel(ctx, 1, smtpCh.ID); err != nil {
+		t.Fatalf("smtp test should succeed after window expires: %v", err)
+	}
+
+	// 2. Auth failure circuit breaker: 2 auth failures + 1 success resets counter;
+	// 3 consecutive AuthErrors auto-disable the channel in storage.
+	smtpStub.mu.Lock()
+	smtpStub.sendErr = messenger.NewAuthError(errors.New("535 Authentication failed"))
+	smtpStub.mu.Unlock()
+
+	for i := 0; i < 2; i++ {
+		res, sendErr := svc.Send(ctx, 1, []int64{smtpCh.ID}, messenger.Message{Content: "try"})
+		if sendErr != nil || len(res) != 1 || res[0].OK {
+			t.Fatalf("expected failed delivery #%d, got res=%+v err=%v", i+1, res, sendErr)
+		}
+	}
+	rec, _ := store.GetChannel(ctx, 1, smtpCh.ID)
+	if !rec.Enabled {
+		t.Fatalf("channel should still be enabled after 2 auth failures")
+	}
+
+	// A successful delivery resets the consecutive auth failure count.
+	smtpStub.mu.Lock()
+	smtpStub.sendErr = nil
+	smtpStub.mu.Unlock()
+	if res, sendErr := svc.Send(ctx, 1, []int64{smtpCh.ID}, messenger.Message{Content: "ok"}); sendErr != nil || !res[0].OK {
+		t.Fatalf("expected success to reset counter, got res=%+v err=%v", res, sendErr)
+	}
+
+	// Non-auth errors must never trip the auth circuit breaker.
+	smtpStub.mu.Lock()
+	smtpStub.sendErr = errors.New("454 Temporary failure")
+	smtpStub.mu.Unlock()
+	for i := 0; i < 4; i++ {
+		_, _ = svc.Send(ctx, 1, []int64{smtpCh.ID}, messenger.Message{Content: "transient"})
+	}
+	rec, _ = store.GetChannel(ctx, 1, smtpCh.ID)
+	if !rec.Enabled {
+		t.Fatalf("transient errors must not trip auth circuit breaker")
+	}
+
+	// 3 consecutive AuthErrors trip the breaker and disable the channel.
+	smtpStub.mu.Lock()
+	smtpStub.sendErr = messenger.NewAuthError(errors.New("535 Authentication failed"))
+	smtpStub.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		res, sendErr := svc.Send(ctx, 1, []int64{smtpCh.ID}, messenger.Message{Content: "bad auth"})
+		if sendErr != nil || len(res) != 1 || res[0].OK {
+			t.Fatalf("expected auth failure #%d, got res=%+v err=%v", i+1, res, sendErr)
+		}
+		if i == 2 && !strings.Contains(res[0].Error, "已自动停用") {
+			t.Fatalf("expected auto-disabled notice on 3rd auth failure, got %q", res[0].Error)
+		}
+	}
+	rec, _ = store.GetChannel(ctx, 1, smtpCh.ID)
+	if rec.Enabled {
+		t.Fatalf("expected channel to be auto-disabled after 3 consecutive auth failures")
 	}
 }

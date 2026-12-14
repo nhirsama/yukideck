@@ -3,6 +3,7 @@ package drivers
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,11 +20,12 @@ import (
 const (
 	defaultWebhookMethod      = http.MethodPost
 	defaultWebhookContentType = "application/json"
+	maxWebhookRedirects       = 5
 )
 
-// WebhookDriver implements an outbound-only generic HTTP Webhook channel.
-// It supports custom URL/body placeholders ({{title}}, {{content}}, {{text}}),
-// custom HTTP methods, Content-Type, and encrypted custom headers.
+// WebhookDriver implements an outbound-only generic HTTPS Webhook channel.
+// It enforces HTTPS-only targets (including redirect hops) and validates resolved
+// IPs at the dialer layer to prevent SSRF and DNS Rebinding attacks.
 type WebhookDriver struct {
 	HTTPClient *http.Client
 }
@@ -32,16 +34,40 @@ func NewWebhookDriver(timeout time.Duration) *WebhookDriver {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &WebhookDriver{
-		HTTPClient: &http.Client{Timeout: timeout},
+	transport := &http.Transport{
+		DialContext:         SafeDialer(timeout).DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 	}
+	return &WebhookDriver{
+		HTTPClient: &http.Client{
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: webhookCheckRedirect,
+		},
+	}
+}
+
+func webhookCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxWebhookRedirects {
+		return messenger.NewPermanentError(errors.New("Webhook 重定向次数过多"))
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return messenger.NewPermanentError(errors.New("Webhook 重定向目标仅允许使用 https:// 协议"))
+	}
+	return nil
 }
 
 func (d *WebhookDriver) Info() messenger.DriverInfo {
 	return messenger.DriverInfo{
 		Type:         "webhook",
 		DisplayName:  "HTTP Webhook",
-		Description:  "通用 HTTP 推送渠道，支持自定义请求头与模板占位符（{{title}}、{{content}}、{{text}}），可对接 Bark、ntfy、飞书/钉钉/Discord/Slack 及自建服务",
+		Description:  "通用 HTTPS 推送渠道，支持自定义请求头与模板占位符（{{title}}、{{content}}、{{text}}），可对接 Bark、ntfy、飞书/钉钉/Discord/Slack 等外部服务",
 		Capabilities: []messenger.Capability{messenger.CapOutbound},
 		Fields: []messenger.ConfigField{
 			{
@@ -51,7 +77,7 @@ func (d *WebhookDriver) Info() messenger.DriverInfo {
 				Required:    true,
 				Type:        "text",
 				FullWidth:   true,
-				Help:        "支持 http:// 或 https://；URL 中的占位符会自动进行 URL 编码",
+				Help:        "仅支持公网 https:// 地址；URL 中的占位符会自动进行 URL 编码",
 			},
 			{
 				Key:      "method",
@@ -237,7 +263,7 @@ func (d *WebhookDriver) Send(ctx context.Context, cfg map[string]any, msg messen
 
 	client := d.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = NewWebhookDriver(10 * time.Second).HTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -295,9 +321,8 @@ func validateWebhookURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("目标 URL 格式无效: %w", err)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return errors.New("目标 URL 仅支持 http:// 或 https:// 协议")
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("目标 URL 仅支持 https:// 协议")
 	}
 	if u.Host == "" {
 		return errors.New("目标 URL 缺少主机地址")
@@ -312,6 +337,7 @@ func hasTemplatePlaceholder(s string) bool {
 }
 
 func buildWebhookURL(rawURL, method string, msg messenger.Message) (string, error) {
+	var finalURL string
 	if hasTemplatePlaceholder(rawURL) {
 		beforeFrag, frag, hasFrag := strings.Cut(rawURL, "#")
 		basePart, queryPart, hasQuery := strings.Cut(beforeFrag, "?")
@@ -326,10 +352,13 @@ func buildWebhookURL(rawURL, method string, msg messenger.Message) (string, erro
 			sb.WriteByte('#')
 			sb.WriteString(renderTemplate(frag, msg, url.QueryEscape))
 		}
-		finalURL := sb.String()
+		finalURL = sb.String()
 		u, err := url.Parse(finalURL)
 		if err != nil || u.Host == "" {
 			return "", errors.New("渲染后的目标 URL 无效")
+		}
+		if !strings.EqualFold(u.Scheme, "https") {
+			return "", errors.New("目标 URL 仅支持 https:// 协议")
 		}
 		return finalURL, nil
 	}
@@ -337,6 +366,9 @@ func buildWebhookURL(rawURL, method string, msg messenger.Message) (string, erro
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
 		return "", errors.New("目标 URL 格式无效")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("目标 URL 仅支持 https:// 协议")
 	}
 	if method == http.MethodGet {
 		q := u.Query()

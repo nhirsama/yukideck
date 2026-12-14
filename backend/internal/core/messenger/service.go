@@ -38,16 +38,36 @@ var defaultSendRetryBackoffs = []time.Duration{
 	1500 * time.Millisecond,
 }
 
+const (
+	defaultTestRateWindow        = time.Hour
+	defaultSMTPTestMaxPerWindow  = 10
+	defaultOtherTestMaxPerWindow = 20
+	defaultAuthFailureThreshold  = 3
+)
+
+type testRateKey struct {
+	userID int64
+	bucket string
+}
+
 type Service struct {
-	store         Store
-	registry      *Registry
-	bus           *CommandBus
-	box           *crypto.Box
-	publicBaseURL string
-	sendTimeout   time.Duration
-	retryBackoffs []time.Duration
-	userLoader    func(ctx context.Context, userID int64) (*auth.User, error)
-	logger        *slog.Logger
+	store                Store
+	registry             *Registry
+	bus                  *CommandBus
+	box                  *crypto.Box
+	publicBaseURL        string
+	sendTimeout          time.Duration
+	retryBackoffs        []time.Duration
+	userLoader           func(ctx context.Context, userID int64) (*auth.User, error)
+	logger               *slog.Logger
+	guardMu              sync.Mutex
+	testCallTimestamps   map[testRateKey][]time.Time
+	authFailureCounts    map[int64]int
+	testRateWindow       time.Duration
+	smtpTestMaxPerWindow int
+	otherTestMaxPerWin   int
+	authFailureThreshold int
+	nowFunc              func() time.Time
 }
 
 func NewService(
@@ -63,20 +83,60 @@ func NewService(
 		sendTimeout = 10 * time.Second
 	}
 	return &Service{
-		store:         store,
-		registry:      registry,
-		bus:           bus,
-		box:           box,
-		publicBaseURL: strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"),
-		sendTimeout:   sendTimeout,
-		retryBackoffs: append([]time.Duration(nil), defaultSendRetryBackoffs...),
-		logger:        logger,
+		store:                store,
+		registry:             registry,
+		bus:                  bus,
+		box:                  box,
+		publicBaseURL:        strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"),
+		sendTimeout:          sendTimeout,
+		retryBackoffs:        append([]time.Duration(nil), defaultSendRetryBackoffs...),
+		logger:               logger,
+		testCallTimestamps:   make(map[testRateKey][]time.Time),
+		authFailureCounts:    make(map[int64]int),
+		testRateWindow:       defaultTestRateWindow,
+		smtpTestMaxPerWindow: defaultSMTPTestMaxPerWindow,
+		otherTestMaxPerWin:   defaultOtherTestMaxPerWindow,
+		authFailureThreshold: defaultAuthFailureThreshold,
+		nowFunc:              time.Now,
 	}
 }
 
 // SetRetryBackoffs overrides transport-level short retry delays (primarily for deterministic tests).
 func (s *Service) SetRetryBackoffs(backoffs []time.Duration) {
 	s.retryBackoffs = append([]time.Duration(nil), backoffs...)
+}
+
+// SetTestRateLimits overrides per-user channel test rate limits (primarily for deterministic tests).
+func (s *Service) SetTestRateLimits(window time.Duration, smtpMax, otherMax int) {
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+	if window > 0 {
+		s.testRateWindow = window
+	}
+	if smtpMax > 0 {
+		s.smtpTestMaxPerWindow = smtpMax
+	}
+	if otherMax > 0 {
+		s.otherTestMaxPerWin = otherMax
+	}
+}
+
+// SetAuthFailureThreshold overrides the consecutive auth failure count that auto-disables a channel.
+func (s *Service) SetAuthFailureThreshold(threshold int) {
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+	if threshold > 0 {
+		s.authFailureThreshold = threshold
+	}
+}
+
+// SetClock overrides the wall clock used for sliding-window rate limiting (for deterministic tests).
+func (s *Service) SetClock(fn func() time.Time) {
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+	if fn != nil {
+		s.nowFunc = fn
+	}
 }
 
 // SetUserLoader injects a read-only user lookup so inbound webhooks and settings can respect
@@ -272,6 +332,7 @@ func (s *Service) UpdateChannel(ctx context.Context, userID, id int64, in Upsert
 	if updated == nil {
 		return nil, httpx.NotFound("渠道不存在")
 	}
+	s.resetAuthFailures(updated.ID)
 
 	warning := s.syncInboundHook(ctx, driver, *updated, merged)
 	view, err := s.toChannelView(*updated, driver, warning)
@@ -299,6 +360,7 @@ func (s *Service) DeleteChannel(ctx context.Context, userID, id int64) error {
 	if err := s.store.DeleteChannel(ctx, userID, id); err != nil {
 		return httpx.Internal("删除渠道失败", err)
 	}
+	s.resetAuthFailures(id)
 	return nil
 }
 
@@ -314,6 +376,9 @@ func (s *Service) TestChannel(ctx context.Context, userID, id int64) error {
 	if !ok || !driver.Info().Supports(CapOutbound) || !rec.EnableOutbound {
 		return httpx.BadRequest("该渠道未开启发送能力 (outbound)")
 	}
+	if limitErr := s.allowTestCall(userID, rec.Type); limitErr != nil {
+		return limitErr
+	}
 	cfg, err := s.decryptMap(rec.ConfigEnc)
 	if err != nil {
 		return httpx.Internal("解密渠道配置失败", err)
@@ -322,8 +387,12 @@ func (s *Service) TestChannel(ctx context.Context, userID, id int64) error {
 		Title:   "YukiDeck 测试推送",
 		Content: fmt.Sprintf("渠道「%s」连通性验证成功。", rec.Name),
 	}); err != nil {
+		if s.handleDeliveryFailure(ctx, *rec, err) {
+			return httpx.BadRequest(fmt.Sprintf("测试推送失败: %s（连续认证失败已达上限，系统已自动停用该渠道，请核对凭据后重新启用）", err.Error()))
+		}
 		return httpx.BadRequest("测试推送失败: " + err.Error())
 	}
+	s.resetAuthFailures(rec.ID)
 	return nil
 }
 
@@ -413,8 +482,13 @@ func (s *Service) Send(ctx context.Context, userID int64, targetChannelIDs []int
 				return
 			}
 			if err := s.sendWithRetry(ctx, driver, cfg, msg); err != nil {
-				res.Error = err.Error()
+				if s.handleDeliveryFailure(ctx, rec, err) {
+					res.Error = fmt.Sprintf("%s（连续认证失败已达上限，已自动停用该渠道）", err.Error())
+				} else {
+					res.Error = err.Error()
+				}
 			} else {
+				s.resetAuthFailures(rec.ID)
 				res.OK = true
 			}
 			results[idx] = res
@@ -833,4 +907,89 @@ func (s *Service) decryptMap(enc string) (map[string]any, error) {
 		return make(map[string]any), nil
 	}
 	return out, nil
+}
+
+func (s *Service) allowTestCall(userID int64, channelType string) error {
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+
+	now := s.nowFunc()
+	window := s.testRateWindow
+	if window <= 0 {
+		window = defaultTestRateWindow
+	}
+	cutoff := now.Add(-window)
+
+	bucket := "other"
+	limit := s.otherTestMaxPerWin
+	label := "渠道测试"
+	if strings.EqualFold(strings.TrimSpace(channelType), "smtp") {
+		bucket = "smtp"
+		limit = s.smtpTestMaxPerWindow
+		label = "SMTP 测试"
+	}
+	if limit <= 0 {
+		return nil
+	}
+
+	key := testRateKey{userID: userID, bucket: bucket}
+	recent := s.testCallTimestamps[key][:0]
+	for _, ts := range s.testCallTimestamps[key] {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	if len(recent) >= limit {
+		s.testCallTimestamps[key] = recent
+		return httpx.TooManyRequests(fmt.Sprintf("%s频率过高，请稍后再试（每小时最多 %d 次）", label, limit))
+	}
+	s.testCallTimestamps[key] = append(recent, now)
+	return nil
+}
+
+func (s *Service) resetAuthFailures(channelID int64) {
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+	delete(s.authFailureCounts, channelID)
+}
+
+// handleDeliveryFailure increments consecutive auth failures for rec and auto-disables the channel
+// once the configured threshold is reached. Returns true when the circuit breaker trips.
+func (s *Service) handleDeliveryFailure(ctx context.Context, rec ChannelRecord, sendErr error) bool {
+	if !IsAuthError(sendErr) {
+		return false
+	}
+
+	s.guardMu.Lock()
+	threshold := s.authFailureThreshold
+	if threshold <= 0 {
+		threshold = defaultAuthFailureThreshold
+	}
+	s.authFailureCounts[rec.ID]++
+	count := s.authFailureCounts[rec.ID]
+	tripped := count >= threshold
+	if tripped {
+		delete(s.authFailureCounts, rec.ID)
+	}
+	s.guardMu.Unlock()
+
+	if !tripped {
+		return false
+	}
+
+	if s.store != nil {
+		latest, err := s.store.GetChannel(ctx, rec.UserID, rec.ID)
+		if err == nil && latest != nil && latest.Enabled {
+			latest.Enabled = false
+			if _, updErr := s.store.UpdateChannel(ctx, *latest); updErr != nil && s.logger != nil {
+				s.logger.Warn("failed to auto-disable channel after auth failures",
+					"channel_id", rec.ID, "channel_type", rec.Type, "err", updErr)
+			}
+		}
+	}
+	if s.logger != nil {
+		s.logger.Warn("channel auto-disabled due to consecutive auth failures",
+			"user_id", rec.UserID, "channel_id", rec.ID, "channel_type", rec.Type, "threshold", threshold)
+	}
+	return true
 }

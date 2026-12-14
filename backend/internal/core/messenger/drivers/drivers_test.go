@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,71 @@ import (
 	"yukideck/internal/core/messenger/drivers"
 )
 
+func TestIsBlockedIPAndSafeDialer(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"127.255.255.254",
+		"::1",
+		"::ffff:127.0.0.1",
+		"::ffff:10.0.0.1",
+		"::ffff:169.254.169.254",
+		"10.0.0.1",
+		"172.16.0.1",
+		"172.31.255.254",
+		"192.168.1.1",
+		"169.254.169.254",
+		"fe80::1",
+		"fc00::1",
+		"fd12:3456:789a::1",
+		"100.64.0.1",
+		"100.100.100.200",
+		"0.0.0.0",
+		"0.0.0.1",
+		"::",
+		"198.18.0.1",
+		"224.0.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"64:ff9b::127.0.0.1",
+	}
+	for _, raw := range blocked {
+		ip := netip.MustParseAddr(raw)
+		if !drivers.IsBlockedIP(ip) {
+			t.Errorf("expected IP %s to be blocked", raw)
+		}
+	}
+
+	allowed := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"93.184.216.34",
+		"2606:4700:4700::1111",
+	}
+	for _, raw := range allowed {
+		ip := netip.MustParseAddr(raw)
+		if drivers.IsBlockedIP(ip) {
+			t.Errorf("expected public IP %s to be allowed", raw)
+		}
+	}
+
+	// Verify SafeDialer blocks actual TCP connection to a loopback listener before connect(2).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+
+	dialer := drivers.SafeDialer(2 * time.Second)
+	conn, err := dialer.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err == nil {
+		_ = conn.Close()
+		t.Fatalf("expected SafeDialer to block loopback %s", ln.Addr().String())
+	}
+	if !errors.Is(err, drivers.ErrBlockedAddress) || !messenger.IsPermanentError(err) {
+		t.Fatalf("expected PermanentError wrapping ErrBlockedAddress, got %v", err)
+	}
+}
+
 func TestWebhookDriverValidateAndMask(t *testing.T) {
 	d := drivers.NewWebhookDriver(5 * time.Second)
 
@@ -36,12 +102,13 @@ func TestWebhookDriverValidateAndMask(t *testing.T) {
 		t.Fatalf("unexpected webhook driver info: %+v", info)
 	}
 
-	// Reject bad URLs, methods, headers, and malformed JSON templates.
+	// Reject non-HTTPS URLs, spaces, methods, headers, and malformed JSON templates.
 	badCases := []struct {
 		name string
 		cfg  map[string]any
 	}{
 		{"missing url", map[string]any{}},
+		{"plain http rejected", map[string]any{"url": "http://example.com/hook"}},
 		{"ftp scheme", map[string]any{"url": "ftp://example.com/hook"}},
 		{"url with space", map[string]any{"url": "https://example.com/a b"}},
 		{"bad method", map[string]any{"url": "https://example.com/hook", "method": "DELETE"}},
@@ -112,12 +179,56 @@ func TestWebhookDriverValidateAndMask(t *testing.T) {
 	}
 }
 
-func TestWebhookDriverSendVariants(t *testing.T) {
-	d := drivers.NewWebhookDriver(5 * time.Second)
+func TestWebhookDriverSendVariantsAndSSRF(t *testing.T) {
+	t.Run("default_client_blocks_loopback_ssrf", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		// Default driver uses SafeDialer — must reject 127.0.0.1 at dial layer.
+		d := drivers.NewWebhookDriver(5 * time.Second)
+		err := d.Send(context.Background(), map[string]any{
+			"url":    srv.URL + "/hook",
+			"method": "POST",
+		}, messenger.Message{Content: "ssrf test"})
+		if err == nil || !errors.Is(err, drivers.ErrBlockedAddress) || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected PermanentError wrapping ErrBlockedAddress, got %v", err)
+		}
+	})
+
+	t.Run("rejects_http_scheme_and_http_redirect", func(t *testing.T) {
+		d := drivers.NewWebhookDriver(5 * time.Second)
+		err := d.Send(context.Background(), map[string]any{
+			"url":    "http://example.com/hook",
+			"method": "POST",
+		}, messenger.Message{Content: "hi"})
+		if err == nil || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected PermanentError for http://, got %v", err)
+		}
+
+		// Redirect from https:// -> http:// must be rejected by CheckRedirect.
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://example.com/downgrade", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		// Use test server's TLS client (so loopback dial succeeds) while keeping WebhookDriver's CheckRedirect.
+		testClient := srv.Client()
+		testClient.CheckRedirect = d.HTTPClient.CheckRedirect
+		dWithTestTLS := &drivers.WebhookDriver{HTTPClient: testClient}
+		err = dWithTestTLS.Send(context.Background(), map[string]any{
+			"url":    srv.URL + "/start",
+			"method": "POST",
+		}, messenger.Message{Content: "hi"})
+		if err == nil || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected PermanentError on https->http redirect, got %v", err)
+		}
+	})
 
 	t.Run("default_json_and_custom_headers", func(t *testing.T) {
 		var gotMethod, gotCT, gotAuth, gotBody string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotMethod = r.Method
 			gotCT = r.Header.Get("Content-Type")
 			gotAuth = r.Header.Get("Authorization")
@@ -127,6 +238,7 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 		}))
 		defer srv.Close()
 
+		d := &drivers.WebhookDriver{HTTPClient: srv.Client()}
 		cfg := map[string]any{
 			"url":     srv.URL + "/notify",
 			"method":  "POST",
@@ -149,12 +261,13 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 
 	t.Run("json_template_escapes_quotes_and_newlines", func(t *testing.T) {
 		var gotBody []byte
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotBody, _ = io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		defer srv.Close()
 
+		d := &drivers.WebhookDriver{HTTPClient: srv.Client()}
 		cfg := map[string]any{
 			"url":           srv.URL,
 			"method":        "POST",
@@ -182,14 +295,14 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 
 	t.Run("get_with_url_placeholders_and_default_query", func(t *testing.T) {
 		var gotRawPath, gotQuery string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotRawPath = r.URL.EscapedPath()
 			gotQuery = r.URL.RawQuery
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
 
-		// Bark-style path placeholders
+		d := &drivers.WebhookDriver{HTTPClient: srv.Client()}
 		cfg := map[string]any{
 			"url":    srv.URL + "/key/{{title}}/{{content}}?group=daily&summary={{text}}",
 			"method": "GET",
@@ -204,7 +317,6 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 			t.Fatalf("unexpected query: %q", gotQuery)
 		}
 
-		// Plain GET without placeholders appends title/content query params
 		cfg2 := map[string]any{
 			"url":    srv.URL + "/push?token=abc",
 			"method": "GET",
@@ -219,12 +331,13 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 
 	t.Run("error_classification_permanent_vs_retryable", func(t *testing.T) {
 		var statusCode int
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(statusCode)
 			_, _ = w.Write([]byte("upstream error detail"))
 		}))
 		defer srv.Close()
 
+		d := &drivers.WebhookDriver{HTTPClient: srv.Client()}
 		cfg := map[string]any{"url": srv.URL, "method": "POST"}
 
 		statusCode = http.StatusUnauthorized
@@ -247,6 +360,7 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 	})
 
 	t.Run("inbound_unsupported", func(t *testing.T) {
+		d := drivers.NewWebhookDriver(5 * time.Second)
 		if err := d.SetupInbound(context.Background(), nil, "", ""); !errors.Is(err, messenger.ErrCapabilityUnsupported) {
 			t.Fatalf("expected ErrCapabilityUnsupported, got %v", err)
 		}
@@ -259,21 +373,28 @@ func TestWebhookDriverSendVariants(t *testing.T) {
 func TestSMTPDriverValidateAndMask(t *testing.T) {
 	d := drivers.NewSMTPDriver(5 * time.Second)
 
-	if info := d.Info(); info.Type != "smtp" || !info.Supports(messenger.CapOutbound) || info.Supports(messenger.CapInbound) {
+	info := d.Info()
+	if info.Type != "smtp" || !info.Supports(messenger.CapOutbound) || info.Supports(messenger.CapInbound) {
 		t.Fatalf("unexpected smtp driver info: %+v", info)
+	}
+	for _, f := range info.Fields {
+		if f.Key == "port" {
+			t.Fatalf("custom port field must not be exposed")
+		}
 	}
 
 	badCases := []struct {
 		name string
 		cfg  map[string]any
 	}{
-		{"missing host", map[string]any{"from": "a@example.com", "to": "b@example.com"}},
-		{"host with port", map[string]any{"host": "smtp.example.com:465", "from": "a@example.com", "to": "b@example.com"}},
-		{"bad port", map[string]any{"host": "smtp.example.com", "port": "99999", "from": "a@example.com", "to": "b@example.com"}},
-		{"bad encryption", map[string]any{"host": "smtp.example.com", "encryption": "ssl2", "from": "a@example.com", "to": "b@example.com"}},
-		{"bad from", map[string]any{"host": "smtp.example.com", "from": "not-an-email", "to": "b@example.com"}},
-		{"bad to", map[string]any{"host": "smtp.example.com", "from": "a@example.com", "to": "bad"}},
-		{"crlf in prefix", map[string]any{"host": "smtp.example.com", "from": "a@example.com", "to": "b@example.com", "subject_prefix": "a\r\nb"}},
+		{"missing host", map[string]any{"username": "u", "password": "p", "from": "a@example.com", "to": "b@example.com"}},
+		{"host with port", map[string]any{"host": "smtp.example.com:465", "username": "u", "password": "p", "from": "a@example.com", "to": "b@example.com"}},
+		{"none encryption forbidden", map[string]any{"host": "smtp.example.com", "encryption": "none", "username": "u", "password": "p", "from": "a@example.com", "to": "b@example.com"}},
+		{"missing username", map[string]any{"host": "smtp.example.com", "encryption": "tls", "password": "p", "from": "a@example.com", "to": "b@example.com"}},
+		{"missing password", map[string]any{"host": "smtp.example.com", "encryption": "tls", "username": "u", "from": "a@example.com", "to": "b@example.com"}},
+		{"bad from", map[string]any{"host": "smtp.example.com", "username": "u", "password": "p", "from": "not-an-email", "to": "b@example.com"}},
+		{"bad to", map[string]any{"host": "smtp.example.com", "username": "u", "password": "p", "from": "a@example.com", "to": "bad"}},
+		{"crlf in prefix", map[string]any{"host": "smtp.example.com", "username": "u", "password": "p", "from": "a@example.com", "to": "b@example.com", "subject_prefix": "a\r\nb"}},
 	}
 	for _, tc := range badCases {
 		if _, err := d.ValidateAndMergeConfig(nil, tc.cfg); err == nil {
@@ -283,7 +404,6 @@ func TestSMTPDriverValidateAndMask(t *testing.T) {
 
 	merged, err := d.ValidateAndMergeConfig(nil, map[string]any{
 		"host":           "smtp.example.com",
-		"port":           "587",
 		"encryption":     "STARTTLS",
 		"username":       "yuki@example.com",
 		"password":       "app-password-1234",
@@ -297,32 +417,25 @@ func TestSMTPDriverValidateAndMask(t *testing.T) {
 	if merged["encryption"] != "starttls" || merged["to"] != "a@example.com,b@example.com" {
 		t.Fatalf("unexpected normalized smtp config: %+v", merged)
 	}
+	if _, hasPort := merged["port"]; hasPort {
+		t.Fatalf("port should not be stored as customizable field: %+v", merged)
+	}
 
 	masked := d.MaskConfig(merged)
 	if masked["has_password"] != true || strings.Contains(masked["password_masked"].(string), "password") {
 		t.Fatalf("unexpected masked smtp config: %+v", masked)
 	}
 
-	// Preserve password when left blank on edit, and clear when clear_password is set.
+	// Preserve password when left blank on edit.
 	preserved, err := d.ValidateAndMergeConfig(merged, map[string]any{
-		"host": "smtp.example.com",
-		"port": "587",
-		"from": "yuki@example.com",
-		"to":   "a@example.com",
+		"host":       "smtp.example.com",
+		"encryption": "tls",
+		"username":   "yuki@example.com",
+		"from":       "yuki@example.com",
+		"to":         "a@example.com",
 	})
 	if err != nil || preserved["password"] != "app-password-1234" {
 		t.Fatalf("expected password preserved, err=%v cfg=%+v", err, preserved)
-	}
-
-	cleared, err := d.ValidateAndMergeConfig(merged, map[string]any{
-		"host":           "smtp.example.com",
-		"port":           "587",
-		"from":           "yuki@example.com",
-		"to":             "a@example.com",
-		"clear_password": true,
-	})
-	if err != nil || cleared["password"] != "" {
-		t.Fatalf("expected password cleared, err=%v cfg=%+v", err, cleared)
 	}
 }
 
@@ -336,17 +449,17 @@ type mockSMTPServer struct {
 	authMechs    string
 	authFailCode int // e.g. 535 or 454; 0 = accept
 
-	mu        sync.Mutex
-	mailFrom  string
-	rcptTo    []string
-	authUsed  string
-	authUser  string
-	authPass  string
-	rawData   string
-	upgraded  bool
+	mu       sync.Mutex
+	mailFrom string
+	rcptTo   []string
+	authUsed string
+	authUser string
+	authPass string
+	rawData  string
+	upgraded bool
 }
 
-func startMockSMTPServer(t *testing.T, implicitTLS, allowSTARTTLS bool, authMechs string, authFailCode int) (*mockSMTPServer, *tls.Config, string, string) {
+func startMockSMTPServer(t *testing.T, implicitTLS, allowSTARTTLS bool, authMechs string, authFailCode int) (*mockSMTPServer, *tls.Config, string) {
 	t.Helper()
 
 	serverCert, clientTLS := generateSelfSignedTLS(t)
@@ -375,8 +488,7 @@ func startMockSMTPServer(t *testing.T, implicitTLS, allowSTARTTLS bool, authMech
 	go s.serve()
 	t.Cleanup(func() { _ = ln.Close() })
 
-	host, port, _ := net.SplitHostPort(ln.Addr().String())
-	return s, clientTLS, host, port
+	return s, clientTLS, ln.Addr().String()
 }
 
 func (s *mockSMTPServer) serve() {
@@ -453,7 +565,7 @@ func (s *mockSMTPServer) handleConn(conn net.Conn) {
 			}
 			s.mu.Unlock()
 			if s.authFailCode > 0 {
-				writeLine(strings.TrimSpace(statusLine(s.authFailCode, "auth failed")))
+				writeLine(strings.TrimSpace(statusLine(s.authFailCode, "Authentication failed")))
 				continue
 			}
 			writeLine("235 Authentication successful")
@@ -476,7 +588,7 @@ func (s *mockSMTPServer) handleConn(conn net.Conn) {
 			s.authPass = string(pBytes)
 			s.mu.Unlock()
 			if s.authFailCode > 0 {
-				writeLine(strings.TrimSpace(statusLine(s.authFailCode, "auth failed")))
+				writeLine(strings.TrimSpace(statusLine(s.authFailCode, "Authentication failed")))
 				continue
 			}
 			writeLine("235 Authentication successful")
@@ -534,13 +646,13 @@ func generateSelfSignedTLS(t *testing.T) (tls.Certificate, *tls.Config) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		Subject:      pkix.Name{CommonName: "smtp.example.test"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		DNSNames:     []string{"localhost"},
+		DNSNames:     []string{"smtp.example.test", "localhost"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -561,15 +673,60 @@ func generateSelfSignedTLS(t *testing.T) (tls.Certificate, *tls.Config) {
 		}
 }
 
-func TestSMTPDriverSendModes(t *testing.T) {
-	t.Run("implicit_tls_with_plain_auth_and_utf8_content", func(t *testing.T) {
-		srv, clientTLS, host, port := startMockSMTPServer(t, true, false, "PLAIN LOGIN", 0)
+func TestSMTPDriverSendModesAndHardening(t *testing.T) {
+	t.Run("default_dialer_blocks_loopback_ssrf", func(t *testing.T) {
+		d := drivers.NewSMTPDriver(2 * time.Second)
+		err := d.Send(context.Background(), map[string]any{
+			"host":       "127.0.0.1",
+			"encryption": "tls",
+			"username":   "u",
+			"password":   "p",
+			"from":       "from@example.com",
+			"to":         "to@example.com",
+		}, messenger.Message{Content: "ssrf"})
+		if err == nil || !errors.Is(err, drivers.ErrBlockedAddress) || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected PermanentError wrapping ErrBlockedAddress, got %v", err)
+		}
+	})
+
+	t.Run("rejects_unencrypted_or_missing_credentials_at_send", func(t *testing.T) {
+		d := drivers.NewSMTPDriver(2 * time.Second)
+		err := d.Send(context.Background(), map[string]any{
+			"host":       "smtp.example.test",
+			"encryption": "none",
+			"username":   "u",
+			"password":   "p",
+			"from":       "from@example.com",
+			"to":         "to@example.com",
+		}, messenger.Message{Content: "hi"})
+		if err == nil || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected PermanentError for encryption=none, got %v", err)
+		}
+
+		err = d.Send(context.Background(), map[string]any{
+			"host":       "smtp.example.test",
+			"encryption": "tls",
+			"from":       "from@example.com",
+			"to":         "to@example.com",
+		}, messenger.Message{Content: "hi"})
+		if err == nil || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected PermanentError for missing auth credentials, got %v", err)
+		}
+	})
+
+	t.Run("implicit_tls_locks_port_465_and_sends_utf8", func(t *testing.T) {
+		srv, clientTLS, listenAddr := startMockSMTPServer(t, true, false, "PLAIN LOGIN", 0)
+		var dialedAddr string
 		d := drivers.NewSMTPDriver(5 * time.Second)
 		d.TLSConfig = clientTLS
+		d.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, listenAddr)
+		}
 
 		cfg := map[string]any{
-			"host":           host,
-			"port":           port,
+			"host":           "smtp.example.test",
+			"port":           "25", // Must be ignored; locked to 465
 			"encryption":     "tls",
 			"username":       "yuki@example.com",
 			"password":       "s3cr3t",
@@ -583,6 +740,9 @@ func TestSMTPDriverSendModes(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("SMTP TLS send failed: %v", err)
+		}
+		if dialedAddr != "smtp.example.test:465" {
+			t.Fatalf("expected locked port 465, got %q", dialedAddr)
 		}
 
 		srv.mu.Lock()
@@ -615,14 +775,18 @@ func TestSMTPDriverSendModes(t *testing.T) {
 		}
 	})
 
-	t.Run("starttls_with_login_auth", func(t *testing.T) {
-		srv, clientTLS, host, port := startMockSMTPServer(t, false, true, "LOGIN", 0)
+	t.Run("starttls_locks_port_587_with_login_auth", func(t *testing.T) {
+		srv, clientTLS, listenAddr := startMockSMTPServer(t, false, true, "LOGIN", 0)
+		var dialedAddr string
 		d := drivers.NewSMTPDriver(5 * time.Second)
 		d.TLSConfig = clientTLS
+		d.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, listenAddr)
+		}
 
 		cfg := map[string]any{
-			"host":       host,
-			"port":       port,
+			"host":       "smtp.example.test",
 			"encryption": "starttls",
 			"username":   "user1",
 			"password":   "pass1",
@@ -631,6 +795,9 @@ func TestSMTPDriverSendModes(t *testing.T) {
 		}
 		if err := d.Send(context.Background(), cfg, messenger.Message{Content: "hello starttls"}); err != nil {
 			t.Fatalf("STARTTLS send failed: %v", err)
+		}
+		if dialedAddr != "smtp.example.test:587" {
+			t.Fatalf("expected locked port 587, got %q", dialedAddr)
 		}
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -642,49 +809,43 @@ func TestSMTPDriverSendModes(t *testing.T) {
 		}
 	})
 
-	t.Run("none_encryption_no_auth_and_error_classification", func(t *testing.T) {
-		_, _, host, port := startMockSMTPServer(t, false, false, "", 0)
-		d := drivers.NewSMTPDriver(5 * time.Second)
-
-		cfg := map[string]any{
-			"host":       host,
-			"port":       port,
-			"encryption": "none",
-			"from":       "from@example.com",
-			"to":         "to@example.com",
-		}
-		if err := d.Send(context.Background(), cfg, messenger.Message{Content: "plain relay"}); err != nil {
-			t.Fatalf("none encryption send failed: %v", err)
+	t.Run("auth_535_returns_auth_error_and_454_is_retryable", func(t *testing.T) {
+		_, clientTLS535, addr535 := startMockSMTPServer(t, true, false, "PLAIN", 535)
+		d535 := drivers.NewSMTPDriver(5 * time.Second)
+		d535.TLSConfig = clientTLS535
+		d535.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr535)
 		}
 
-		// 535 -> PermanentError
-		_, _, host535, port535 := startMockSMTPServer(t, false, false, "PLAIN", 535)
-		err := d.Send(context.Background(), map[string]any{
-			"host":       host535,
-			"port":       port535,
-			"encryption": "none",
+		err := d535.Send(context.Background(), map[string]any{
+			"host":       "smtp.example.test",
+			"encryption": "tls",
 			"username":   "u",
 			"password":   "bad",
 			"from":       "from@example.com",
 			"to":         "to@example.com",
 		}, messenger.Message{Content: "hi"})
-		if err == nil || !messenger.IsPermanentError(err) {
-			t.Fatalf("expected PermanentError on 535 auth failure, got %v", err)
+		if err == nil || !messenger.IsAuthError(err) || !messenger.IsPermanentError(err) {
+			t.Fatalf("expected AuthError + PermanentError on 535, got %v", err)
 		}
 
-		// 454 -> Retryable transient error
-		_, _, host454, port454 := startMockSMTPServer(t, false, false, "PLAIN", 454)
-		err = d.Send(context.Background(), map[string]any{
-			"host":       host454,
-			"port":       port454,
-			"encryption": "none",
+		_, clientTLS454, addr454 := startMockSMTPServer(t, true, false, "PLAIN", 454)
+		d454 := drivers.NewSMTPDriver(5 * time.Second)
+		d454.TLSConfig = clientTLS454
+		d454.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr454)
+		}
+
+		err = d454.Send(context.Background(), map[string]any{
+			"host":       "smtp.example.test",
+			"encryption": "tls",
 			"username":   "u",
 			"password":   "temp",
 			"from":       "from@example.com",
 			"to":         "to@example.com",
 		}, messenger.Message{Content: "hi"})
-		if err == nil || messenger.IsPermanentError(err) {
-			t.Fatalf("expected retryable error on 454 temp failure, got %v", err)
+		if err == nil || messenger.IsAuthError(err) || messenger.IsPermanentError(err) {
+			t.Fatalf("expected retryable non-auth error on 454, got %v", err)
 		}
 	})
 }

@@ -133,7 +133,10 @@ function ChannelsSection() {
   const testMut = useMutation({
     mutationFn: (id: number) => coreApi.testChannel(id),
     onSuccess: () => showToast('测试消息已发送'),
-    onError: (err: Error) => showToast(`测试失败：${err.message}`, 'error'),
+    onError: (err: Error) => {
+      void qc.invalidateQueries({ queryKey: ['messenger', 'channels'] });
+      showToast(`测试失败：${err.message}`, 'error');
+    },
   });
 
   return (

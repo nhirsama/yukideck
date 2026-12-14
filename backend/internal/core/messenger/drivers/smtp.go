@@ -16,7 +16,6 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
-	"strconv"
 	"strings"
 	"time"
 
@@ -27,14 +26,19 @@ import (
 const (
 	smtpEncryptionTLS      = "tls"
 	smtpEncryptionSTARTTLS = "starttls"
-	smtpEncryptionNone     = "none"
-	defaultSMTPPort        = "465"
+	smtpPortTLS            = "465"
+	smtpPortSTARTTLS       = "587"
 )
 
 // SMTPDriver implements an outbound-only email notification channel using a user's own SMTP server.
+// Security constraints:
+//   - Only locked ports 465 (SMTPS) and 587 (STARTTLS) are allowed; port 25 and custom ports are prohibited.
+//   - TLS 1.2+ certificate verification and SMTP authentication (username + password) are mandatory.
+//   - Outbound TCP dialing validates the resolved IP via SafeDialer to block SSRF / DNS Rebinding.
 type SMTPDriver struct {
-	Timeout   time.Duration
-	TLSConfig *tls.Config // Optional override for testing with custom CAs
+	Timeout     time.Duration
+	TLSConfig   *tls.Config                                                    // Optional override for tests with custom CAs
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) // Optional override for in-process tests
 }
 
 func NewSMTPDriver(timeout time.Duration) *SMTPDriver {
@@ -48,7 +52,7 @@ func (d *SMTPDriver) Info() messenger.DriverInfo {
 	return messenger.DriverInfo{
 		Type:         "smtp",
 		DisplayName:  "SMTP 邮件",
-		Description:  "通过个人 SMTP 服务器发送邮件通知（支持 SSL/TLS、STARTTLS 与多收件人）",
+		Description:  "通过个人 SMTP 服务器发送邮件通知（仅支持 465 SSL/TLS 与 587 STARTTLS，强制开启 TLS 校验与账号认证）",
 		Capabilities: []messenger.Capability{messenger.CapOutbound},
 		Fields: []messenger.ConfigField{
 			{
@@ -59,46 +63,30 @@ func (d *SMTPDriver) Info() messenger.DriverInfo {
 				Type:        "text",
 			},
 			{
-				Key:         "port",
-				Label:       "端口",
-				Placeholder: "465（SSL/TLS）或 587（STARTTLS）",
-				Required:    true,
-				Type:        "text",
-				Default:     defaultSMTPPort,
-			},
-			{
 				Key:      "encryption",
-				Label:    "加密方式",
+				Label:    "连接方式",
 				Required: true,
 				Type:     "select",
 				Default:  smtpEncryptionTLS,
 				Options: []messenger.ConfigFieldOption{
-					{Value: smtpEncryptionTLS, Label: "SSL / TLS（隐式加密，常用 465）"},
-					{Value: smtpEncryptionSTARTTLS, Label: "STARTTLS（升级加密，常用 587）"},
-					{Value: smtpEncryptionNone, Label: "无加密（仅限内网中继，常用 25）"},
+					{Value: smtpEncryptionTLS, Label: "465 — SSL / TLS（隐式加密）"},
+					{Value: smtpEncryptionSTARTTLS, Label: "587 — STARTTLS（升级加密）"},
 				},
 			},
 			{
 				Key:         "username",
-				Label:       "用户名（可选）",
-				Placeholder: "邮箱账号，无认证中继可留空",
-				Required:    false,
+				Label:       "用户名",
+				Placeholder: "邮箱账号，例如 you@example.com",
+				Required:    true,
 				Type:        "text",
 			},
 			{
 				Key:         "password",
-				Label:       "密码 / 授权码（可选）",
+				Label:       "密码 / 授权码",
 				Placeholder: "SMTP 登录密码或邮箱授权码",
 				Secret:      true,
-				Required:    false,
+				Required:    true,
 				Type:        "password",
-			},
-			{
-				Key:         "subject_prefix",
-				Label:       "主题前缀（可选）",
-				Placeholder: "例如：[YukiDeck]",
-				Required:    false,
-				Type:        "text",
 			},
 			{
 				Key:         "from",
@@ -114,7 +102,26 @@ func (d *SMTPDriver) Info() messenger.DriverInfo {
 				Required:    true,
 				Type:        "text",
 			},
+			{
+				Key:         "subject_prefix",
+				Label:       "主题前缀（可选）",
+				Placeholder: "例如：[YukiDeck]",
+				Required:    false,
+				Type:        "text",
+				FullWidth:   true,
+			},
 		},
+	}
+}
+
+func smtpPortForEncryption(encryption string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(encryption)) {
+	case smtpEncryptionTLS:
+		return smtpPortTLS, nil
+	case smtpEncryptionSTARTTLS:
+		return smtpPortSTARTTLS, nil
+	default:
+		return "", errors.New("连接方式仅支持 465 (SSL/TLS) 或 587 (STARTTLS)")
 	}
 }
 
@@ -130,38 +137,31 @@ func (d *SMTPDriver) ValidateAndMergeConfig(existingPlain, incoming map[string]a
 		return nil, errors.New("SMTP 服务器地址格式无效（请仅填写主机名或 IP，不要包含端口或协议）")
 	}
 
-	portStr := getString(incoming, "port")
-	if portStr == "" {
-		portStr = defaultSMTPPort
-	}
-	portNum, err := strconv.Atoi(portStr)
-	if err != nil || portNum < 1 || portNum > 65535 {
-		return nil, errors.New("SMTP 端口必须为 1~65535 的整数")
-	}
-
 	encryption := strings.ToLower(getString(incoming, "encryption"))
 	if encryption == "" {
 		encryption = smtpEncryptionTLS
 	}
-	switch encryption {
-	case smtpEncryptionTLS, smtpEncryptionSTARTTLS, smtpEncryptionNone:
-	default:
-		return nil, errors.New("加密方式仅支持 tls、starttls 或 none")
+	if _, err := smtpPortForEncryption(encryption); err != nil {
+		return nil, err
 	}
 
 	username := getString(incoming, "username")
+	if username == "" && existingPlain != nil {
+		username = getString(existingPlain, "username")
+	}
+	if username == "" {
+		return nil, errors.New("请填写 SMTP 认证用户名")
+	}
 	if strings.ContainsAny(username, "\r\n") {
 		return nil, errors.New("SMTP 用户名不能包含换行符")
 	}
 
-	var password string
-	if getBool(incoming, "clear_password") {
-		password = ""
-	} else {
-		password = getString(incoming, "password")
-		if password == "" && existingPlain != nil {
-			password = getString(existingPlain, "password")
-		}
+	password := getString(incoming, "password")
+	if password == "" && existingPlain != nil {
+		password = getString(existingPlain, "password")
+	}
+	if password == "" {
+		return nil, errors.New("请填写 SMTP 认证密码或授权码")
 	}
 	if strings.ContainsAny(password, "\r\n") {
 		return nil, errors.New("SMTP 密码不能包含换行符")
@@ -203,7 +203,6 @@ func (d *SMTPDriver) ValidateAndMergeConfig(existingPlain, incoming map[string]a
 
 	return map[string]any{
 		"host":           host,
-		"port":           strconv.Itoa(portNum),
 		"encryption":     encryption,
 		"username":       username,
 		"password":       password,
@@ -215,10 +214,13 @@ func (d *SMTPDriver) ValidateAndMergeConfig(existingPlain, incoming map[string]a
 
 func (d *SMTPDriver) MaskConfig(plain map[string]any) map[string]any {
 	password := getString(plain, "password")
+	encryption := strings.ToLower(fallbackString(getString(plain, "encryption"), smtpEncryptionTLS))
+	if encryption != smtpEncryptionTLS && encryption != smtpEncryptionSTARTTLS {
+		encryption = smtpEncryptionTLS
+	}
 	return map[string]any{
 		"host":            getString(plain, "host"),
-		"port":            fallbackString(getString(plain, "port"), defaultSMTPPort),
-		"encryption":      fallbackString(getString(plain, "encryption"), smtpEncryptionTLS),
+		"encryption":      encryption,
 		"username":        getString(plain, "username"),
 		"password_masked": crypto.MaskSecret(password),
 		"has_password":    password != "",
@@ -230,7 +232,6 @@ func (d *SMTPDriver) MaskConfig(plain map[string]any) map[string]any {
 
 func (d *SMTPDriver) Send(ctx context.Context, cfg map[string]any, msg messenger.Message) error {
 	host := getString(cfg, "host")
-	port := fallbackString(getString(cfg, "port"), defaultSMTPPort)
 	encryption := strings.ToLower(fallbackString(getString(cfg, "encryption"), smtpEncryptionTLS))
 	username := getString(cfg, "username")
 	password := getString(cfg, "password")
@@ -238,8 +239,12 @@ func (d *SMTPDriver) Send(ctx context.Context, cfg map[string]any, msg messenger
 	toRaw := strings.ReplaceAll(getString(cfg, "to"), "，", ",")
 	subjectPrefix := getString(cfg, "subject_prefix")
 
-	if host == "" || fromRaw == "" || toRaw == "" {
-		return messenger.NewPermanentError(errors.New("smtp 配置不完整"))
+	port, err := smtpPortForEncryption(encryption)
+	if err != nil {
+		return messenger.NewPermanentError(err)
+	}
+	if host == "" || username == "" || password == "" || fromRaw == "" || toRaw == "" {
+		return messenger.NewPermanentError(errors.New("smtp 配置不完整（服务器、账号、密码、发件人与收件人均必填）"))
 	}
 
 	title := strings.TrimSpace(msg.Title)
@@ -267,9 +272,15 @@ func (d *SMTPDriver) Send(ctx context.Context, cfg map[string]any, msg messenger
 	}
 
 	addr := net.JoinHostPort(host, port)
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	dialFn := d.DialContext
+	if dialFn == nil {
+		dialFn = SafeDialer(timeout).DialContext
+	}
+	conn, err := dialFn(ctx, "tcp", addr)
 	if err != nil {
+		if messenger.IsPermanentError(err) {
+			return err
+		}
 		return fmt.Errorf("连接 SMTP 服务器失败: %w", err)
 	}
 	_ = conn.SetDeadline(deadline)
@@ -306,11 +317,9 @@ func (d *SMTPDriver) Send(ctx context.Context, cfg map[string]any, msg messenger
 		}
 	}
 
-	if username != "" || password != "" {
-		auth := selectSMTPAuth(client, username, password, host, encryption == smtpEncryptionNone)
-		if err := client.Auth(auth); err != nil {
-			return classifySMTPError(fmt.Errorf("SMTP 认证失败: %w", err))
-		}
+	auth := selectSMTPAuth(client, username, password, host)
+	if err := client.Auth(auth); err != nil {
+		return classifySMTPAuthError(fmt.Errorf("SMTP 认证失败: %w", err))
 	}
 
 	if err := client.Mail(fromAddr.Address); err != nil {
@@ -365,6 +374,9 @@ func (d *SMTPDriver) buildTLSConfig(host string) *tls.Config {
 		if cp.ServerName == "" {
 			cp.ServerName = host
 		}
+		if cp.MinVersion == 0 {
+			cp.MinVersion = tls.VersionTLS12
+		}
 		return cp
 	}
 	return &tls.Config{
@@ -375,7 +387,7 @@ func (d *SMTPDriver) buildTLSConfig(host string) *tls.Config {
 
 // --- SMTP Auth & Message Helpers ---
 
-func selectSMTPAuth(client *smtp.Client, username, password, host string, allowUnencrypted bool) smtp.Auth {
+func selectSMTPAuth(client *smtp.Client, username, password, host string) smtp.Auth {
 	ok, mechs := client.Extension("AUTH")
 	if ok {
 		upper := strings.ToUpper(mechs)
@@ -383,27 +395,7 @@ func selectSMTPAuth(client *smtp.Client, username, password, host string, allowU
 			return &smtpLoginAuth{username: username, password: password}
 		}
 	}
-	if allowUnencrypted {
-		return &smtpPlainUnencryptedAuth{username: username, password: password}
-	}
 	return smtp.PlainAuth("", username, password, host)
-}
-
-type smtpPlainUnencryptedAuth struct {
-	username string
-	password string
-}
-
-func (a *smtpPlainUnencryptedAuth) Start(_ *smtp.ServerInfo) (string, []byte, error) {
-	resp := []byte("\x00" + a.username + "\x00" + a.password)
-	return "PLAIN", resp, nil
-}
-
-func (a *smtpPlainUnencryptedAuth) Next(_ []byte, more bool) ([]byte, error) {
-	if more {
-		return nil, errors.New("unexpected SMTP PLAIN challenge")
-	}
-	return nil, nil
 }
 
 type smtpLoginAuth struct {
@@ -411,7 +403,10 @@ type smtpLoginAuth struct {
 	password string
 }
 
-func (a *smtpLoginAuth) Start(_ *smtp.ServerInfo) (string, []byte, error) {
+func (a *smtpLoginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if !server.TLS {
+		return "", nil, errors.New("SMTP LOGIN 认证必须在 TLS 加密连接上进行")
+	}
 	return "LOGIN", nil, nil
 }
 
@@ -503,6 +498,17 @@ func generateMessageID(host string) string {
 		domain = "yukideck.local"
 	}
 	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), hex.EncodeToString(randBytes[:]), domain)
+}
+
+func classifySMTPAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var protoErr *textproto.Error
+	if errors.As(err, &protoErr) && protoErr.Code >= 500 && protoErr.Code < 600 {
+		return messenger.NewAuthError(err)
+	}
+	return classifySMTPError(err)
 }
 
 func classifySMTPError(err error) error {

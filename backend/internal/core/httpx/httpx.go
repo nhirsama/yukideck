@@ -52,6 +52,10 @@ func PayloadTooLarge(msg string) *AppError {
 	return &AppError{Status: http.StatusRequestEntityTooLarge, Code: "payload_too_large", Message: msg}
 }
 
+func TooManyRequests(msg string) *AppError {
+	return &AppError{Status: http.StatusTooManyRequests, Code: "too_many_requests", Message: msg}
+}
+
 func Internal(msg string, err error) *AppError {
 	return &AppError{Status: http.StatusInternalServerError, Code: "internal_error", Message: msg, Err: err}
 }

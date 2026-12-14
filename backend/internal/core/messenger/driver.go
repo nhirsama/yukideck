@@ -41,7 +41,40 @@ func NewPermanentError(err error) error {
 
 func IsPermanentError(err error) bool {
 	var pe *PermanentError
-	return errors.As(err, &pe)
+	var ae *AuthError
+	return errors.As(err, &pe) || errors.As(err, &ae)
+}
+
+// AuthError marks a non-retryable credential/authentication failure (e.g. SMTP 535)
+// that contributes toward automatic channel circuit-breaking.
+type AuthError struct {
+	Err error
+}
+
+func (e *AuthError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *AuthError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func NewAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &AuthError{Err: err}
+}
+
+func IsAuthError(err error) bool {
+	var ae *AuthError
+	return errors.As(err, &ae)
 }
 
 func (d DriverInfo) Supports(cap Capability) bool {
