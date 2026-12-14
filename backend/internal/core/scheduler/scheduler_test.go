@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -41,5 +42,43 @@ func TestEngineUpsertAndRemove(t *testing.T) {
 	eng.Remove("demo:1")
 	if eng.Has("demo:1") {
 		t.Fatalf("expected job demo:1 to be removed")
+	}
+}
+
+func TestEnginePreventsOverlappingRuns(t *testing.T) {
+	eng := New(2*time.Second, nil)
+	eng.Start()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = eng.Stop(ctx)
+	}()
+
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+	var started atomic.Int32
+
+	if err := eng.Upsert("slow:job", "@every 50ms", "", func(_ context.Context) error {
+		started.Add(1)
+		cur := inFlight.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(180 * time.Millisecond)
+		inFlight.Add(-1)
+		return nil
+	}); err != nil {
+		t.Fatalf("Upsert slow job: %v", err)
+	}
+
+	time.Sleep(320 * time.Millisecond)
+	if started.Load() == 0 {
+		t.Fatalf("expected slow job to run at least once")
+	}
+	if maxConcurrent.Load() > 1 {
+		t.Fatalf("expected non-overlapping execution (max 1 concurrent), got %d", maxConcurrent.Load())
 	}
 }
