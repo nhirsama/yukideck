@@ -36,6 +36,16 @@ var (
 		"apac.anthropic.",
 		"global.anthropic.",
 		"anthropic.",
+		"us.openai.",
+		"eu.openai.",
+		"apac.openai.",
+		"global.openai.",
+		"openai.",
+		"us.amazon.",
+		"eu.amazon.",
+		"apac.amazon.",
+		"global.amazon.",
+		"amazon.",
 	}
 
 	shanghaiLocation = func() *time.Location {
@@ -70,6 +80,17 @@ var cnStatutoryHolidays = map[string]struct{}{
 	"2026-09-25": {}, "2026-09-26": {}, "2026-09-27": {}, // 中秋
 	"2026-10-01": {}, "2026-10-02": {}, "2026-10-03": {}, "2026-10-04": {},
 	"2026-10-05": {}, "2026-10-06": {}, "2026-10-07": {}, // 国庆
+
+	// 2027
+	"2027-01-01": {}, "2027-01-02": {}, "2027-01-03": {}, // 元旦
+	"2027-02-05": {}, "2027-02-06": {}, "2027-02-07": {}, "2027-02-08": {},
+	"2027-02-09": {}, "2027-02-10": {}, "2027-02-11": {}, "2027-02-12": {}, "2027-02-13": {}, // 春节
+	"2027-04-03": {}, "2027-04-04": {}, "2027-04-05": {}, // 清明
+	"2027-05-01": {}, "2027-05-02": {}, "2027-05-03": {}, "2027-05-04": {}, "2027-05-05": {}, // 劳动节
+	"2027-06-09": {}, // 端午
+	"2027-09-15": {}, // 中秋
+	"2027-10-01": {}, "2027-10-02": {}, "2027-10-03": {}, "2027-10-04": {},
+	"2027-10-05": {}, "2027-10-06": {}, "2027-10-07": {}, // 国庆
 }
 
 // builtinTimeTaggers maps canonical BillingModel keys to their time-based tagger function.
@@ -212,6 +233,10 @@ var builtinAliasRules = []builtinAliasRule{
 	{pattern: "gemini-4.0-carbon*", canonical: "gemini-4-carbon"},
 	{pattern: "gemini-4.0-argon*", canonical: "gemini-4-argon"},
 	{pattern: "gemini-4.0-hydrogen*", canonical: "gemini-4-hydrogen"},
+
+	// DeepSeek V4.1 provider spelling aliases (e.g. Fireworks `deepseek-v4p1-flash-1214`)
+	{pattern: "deepseek-v4p1-flash-1214*", canonical: "deepseek-v4.1-flash-1214"},
+	{pattern: "deepseek-v4p1-flash*", canonical: "deepseek-v4.1-flash"},
 }
 
 // stripChannelPrefixes removes multi-level slash channel prefixes (e.g. a/b/c/model -> model)

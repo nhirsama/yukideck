@@ -513,6 +513,9 @@ func TestNormalizeModelAndPricing(t *testing.T) {
 		{"gpt-6.1-sol", 2.00, 10.00},
 		{"my-relay/gpt-6.2-sol-20261117", 2.00, 10.00},
 		{"gpt-6.2-astra", 8.00, 40.00},
+		{"gpt-6.3-astra", 8.00, 40.00},
+		{"global.openai.gpt-6.3-astra", 8.00, 40.00},
+		{"gpt-6.3-astra-healthcare", 8.00, 40.00},
 		{"gpt-6.1-terra", 1.00, 5.00},
 		{"gpt-6-luna", 0.10, 0.50},
 		{"gpt-5.6-sol", 4.00, 20.00},
@@ -523,17 +526,26 @@ func TestNormalizeModelAndPricing(t *testing.T) {
 		{"my-private-proxy/gpt-5.4-mini-20260601", 0.75, 4.50},
 		{"gpt-5.4-nano", 0.20, 1.25},
 		{"google-antigravity/gemini-4-neon-high", 3.00, 15.00},
-		{"gemini-4-carbon", 2.00, 10.00},
+		{"gemini-4-carbon", 4.00, 20.00},
+		{"gemini-4-argon", 4.00, 20.00},
 		{"gemini-4-hydrogen", 1.50, 7.50},
 		{"gemini-3.8-flash", 0.75, 3.75},
 		{"gemini-3-pro-preview", 2.00, 12.00},
 		{"deepseek/deepseek-v4-pro", 0.66, 1.98},
+		{"deepseek/deepseek-v4.1-flash-1214", 0.15, 0.60},
+		{"fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1214", 0.15, 0.60},
 		{"deepseek-v3.2", 0.28, 0.42},
 		{"zai-org/glm-5.3", 1.40, 4.40},
+		{"z-ai/glm-5.4", 1.40, 4.40},
 		{"glm-5.1", 1.40, 4.40},
 		{"moonshotai/kimi-k3.1-pro", 2.00, 10.00},
 		{"qwen/qwen3.8-max-0902", 2.00, 6.00},
+		{"qwen/qwen4-35b-a3b", 0.06, 0.36},
 		{"minimax/MiniMax-M3", 0.30, 1.20},
+		{"minimax/MiniMax-M4", 0.80, 3.10},
+		{"minimax/MiniMax-M4-Highspeed", 1.60, 6.20},
+		{"meta/muse-ember-1.1", 0.07, 0.35},
+		{"bedrock/global.amazon.ergo-1.0", 1.00, 3.00},
 		{"x-ai/grok-4.7", 2.00, 6.00},
 		{"grok-4.5", 2.00, 6.00},
 	}
@@ -1428,6 +1440,68 @@ func TestImportedOfficialCatalogHistoryAndMultipliers(t *testing.T) {
 	})
 	if math.Abs(cGrok4Fast-0.70) > 1e-6 {
 		t.Fatalf("grok-4-fast cost=%.4f, want 0.70", cGrok4Fast)
+	}
+
+	// 8. DeepSeek V4.1 Flash 1214 peak (2x) vs off-peak (1x) vs 2027 CN statutory holiday (1x)
+	// 2026-12-16 Wednesday 10:00 CST (workday peak) -> 2x ($0.30 + $1.20 + $0.006 = $1.506)
+	cDS41Peak, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "deepseek/deepseek-v4.1-flash-1214", HourBucket: time.Date(2026, 12, 16, 10, 0, 0, 0, cst).UTC(),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000,
+	})
+	// 2026-12-16 Wednesday 22:00 CST (off-peak) -> 1x ($0.15 + $0.60 + $0.003 = $0.753)
+	cDS41Off, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "deepseek/deepseek-v4.1-flash-1214", HourBucket: time.Date(2026, 12, 16, 22, 0, 0, 0, cst).UTC(),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000,
+	})
+	// 2027-02-08 Monday 10:00 CST (2027 Spring Festival holiday -> off-peak) -> 1x ($0.753)
+	cDS41Hol2027, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "deepseek-v4.1-flash-1214", HourBucket: time.Date(2027, 2, 8, 10, 0, 0, 0, cst).UTC(),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000,
+	})
+	if math.Abs(cDS41Peak-1.506) > 1e-6 || math.Abs(cDS41Off-0.753) > 1e-6 || math.Abs(cDS41Hol2027-0.753) > 1e-6 {
+		t.Fatalf("deepseek-v4.1-flash-1214 costs=(peak=%.4f, off=%.4f, hol2027=%.4f), want (1.506, 0.753, 0.753)", cDS41Peak, cDS41Off, cDS41Hol2027)
+	}
+
+	// 9. OpenAI gpt-6.3-astra standard, long-context (>272k: 2x in / 1.5x out), fast (2x), and stacked fast+ctx
+	dec15 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	// Standard: $8 + $40 + $0.4 + $10 = $58.40
+	cAstra63Base, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "gpt-6.3-astra", HourBucket: dec15,
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000, CacheWriteTokens: 1_000_000,
+	})
+	// Long-context >272k: $16 + $60 + $0.8 + $20 = $96.80
+	cAstra63Long, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "gpt-6.3-astra:ctx>272k", HourBucket: dec15,
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000, CacheWriteTokens: 1_000_000,
+	})
+	// Stacked fast + >272k: 2x * $96.80 = $193.60
+	cAstra63FastLong, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "global.openai.gpt-6.3-astra:fast:ctx>272k", HourBucket: dec15,
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000, CacheWriteTokens: 1_000_000,
+	})
+	if math.Abs(cAstra63Base-58.40) > 1e-6 || math.Abs(cAstra63Long-96.80) > 1e-6 || math.Abs(cAstra63FastLong-193.60) > 1e-6 {
+		t.Fatalf("gpt-6.3-astra costs=(base=%.4f, long=%.4f, fastLong=%.4f), want (58.40, 96.80, 193.60)", cAstra63Base, cAstra63Long, cAstra63FastLong)
+	}
+
+	// 10. Gemini 4 Carbon Dec 2026 price step ($2/$10 -> $4/$20) & Gemini 3.8 Flash Jan 2027 step ($0.75/$3.75 -> $1.50/$7.50)
+	cCarbonNov, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "gemini-4-carbon", HourBucket: time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000,
+	})
+	cCarbonDec, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "gemini-4-carbon", HourBucket: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000,
+	})
+	cFlash38Dec, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "gemini-3.8-flash", HourBucket: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000,
+	})
+	cFlash38Jan27, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "gemini-3.8-flash", HourBucket: time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000,
+	})
+	if math.Abs(cCarbonNov-12.00) > 1e-6 || math.Abs(cCarbonDec-24.00) > 1e-6 || math.Abs(cFlash38Dec-4.50) > 1e-6 || math.Abs(cFlash38Jan27-9.00) > 1e-6 {
+		t.Fatalf("gemini versioned costs=(carbonNov=%.2f, carbonDec=%.2f, f38Dec=%.2f, f38Jan27=%.2f), want (12, 24, 4.5, 9)", cCarbonNov, cCarbonDec, cFlash38Dec, cFlash38Jan27)
 	}
 }
 

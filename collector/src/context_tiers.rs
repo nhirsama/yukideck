@@ -7,12 +7,17 @@
 //! name so normal turns and long-context turns aggregate cleanly into separate billing slices
 //! without altering the database schema.
 
-const DOT_CHANNEL_PREFIXES: [&str; 5] = [
+const DOT_CHANNEL_PREFIXES: [&str; 10] = [
     "us.anthropic.",
     "eu.anthropic.",
     "apac.anthropic.",
     "global.anthropic.",
     "anthropic.",
+    "us.openai.",
+    "eu.openai.",
+    "apac.openai.",
+    "global.openai.",
+    "openai.",
 ];
 
 const IGNORED_COLON_TAGS: [&str; 9] = [
@@ -171,6 +176,7 @@ fn rules_for_model(m: &str) -> Option<&'static [ContextTierRule]> {
         || matches_exact_or_variant(m, "gpt-6.1-terra")
         || matches_exact_or_variant(m, "gpt-6.2-sol")
         || matches_exact_or_variant(m, "gpt-6.2-astra")
+        || matches_exact_or_variant(m, "gpt-6.3-astra")
         || m == "gpt-astra-latest"
         || m == "gpt-sol-latest"
         || m == "gpt-terra-latest"
@@ -383,6 +389,16 @@ mod tests {
         assert_eq!(context_tier_suffix("gpt-5.5-pro", 300_000), None);
         assert_eq!(context_tier_suffix("gpt-5.6-cyber", 300_000), None);
         assert_eq!(context_tier_suffix("gpt-6.1-sol:ultrafast", 300_000), Some(":ctx>272k"));
+        assert_eq!(context_tier_suffix("gpt-6.3-astra", 272_000), None);
+        assert_eq!(context_tier_suffix("gpt-6.3-astra", 272_001), Some(":ctx>272k"));
+        assert_eq!(
+            context_tier_suffix("global.openai.gpt-6.3-astra:fast", 300_000),
+            Some(":ctx>272k")
+        );
+        assert_eq!(
+            context_tier_suffix("gpt-6.3-astra-healthcare", 300_000),
+            Some(":ctx>272k")
+        );
     }
 
     #[test]
@@ -412,6 +428,7 @@ mod tests {
 
         assert_eq!(context_tier_suffix("minimax-m3", 512_001), Some(":ctx>512k"));
         assert_eq!(context_tier_suffix("minimax-m3.1-flash", 600_000), None);
+        assert_eq!(context_tier_suffix("minimax-m4", 800_000), None);
     }
 
     #[test]

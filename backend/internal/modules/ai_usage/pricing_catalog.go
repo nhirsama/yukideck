@@ -368,6 +368,13 @@ var builtinBillingCatalog = []BillingModelPricing{
 			{EffectiveFrom: "2027-03-01", Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1, CacheWritePerM: 2.5, CacheWrite1hPerM: 5}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2, "ultrafast": 6}},
 		},
 	},
+	{
+		BillingModel: "gpt-6.3-astra",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{Base: RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, ContextRates: ctxMap("ctx>272k", longCtxRate(RateCard{InputPerM: 8, OutputPerM: 40, CacheReadPerM: 0.4, CacheWritePerM: 10, CacheWrite1hPerM: 20}, 2, 1.5)), TagMultipliers: map[string]float64{"fast": 2}},
+		},
+	},
 	baseOnly("gpt-daybreak-blue", true, RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.4, CacheWritePerM: 5}),
 	baseOnly("gpt-daybreak-red", true, RateCard{InputPerM: 12.5, OutputPerM: 75, CacheReadPerM: 1.25, CacheWritePerM: 15.625}),
 	baseOnly("gpt-rosalind-discovery", true, RateCard{InputPerM: 5, OutputPerM: 25, CacheReadPerM: 0.5}),
@@ -463,13 +470,35 @@ var builtinBillingCatalog = []BillingModelPricing{
 		Versions: []PriceVersion{
 			{Base: RateCard{InputPerM: 1.5, OutputPerM: 7.5, CacheReadPerM: 0.15}},
 			{EffectiveFrom: "2026-08-21T00:10:48+08:00", Base: RateCard{InputPerM: 0.75, OutputPerM: 3.75, CacheReadPerM: 0.075}},
+			{EffectiveFrom: "2027-01-01", Base: RateCard{InputPerM: 1.5, OutputPerM: 7.5, CacheReadPerM: 0.15}},
 		},
 	},
 	baseOnly("gemini-3.7-flash", true, RateCard{InputPerM: 0.75, OutputPerM: 3.75, CacheReadPerM: 0.075}),
-	baseOnly("gemini-3.8-flash", true, RateCard{InputPerM: 0.75, OutputPerM: 3.75, CacheReadPerM: 0.075}),
+	{
+		BillingModel: "gemini-3.8-flash",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{Base: RateCard{InputPerM: 0.75, OutputPerM: 3.75, CacheReadPerM: 0.075}},
+			{EffectiveFrom: "2027-01-01", Base: RateCard{InputPerM: 1.5, OutputPerM: 7.5, CacheReadPerM: 0.15}},
+		},
+	},
 	baseOnly("gemini-3.8-live", true, RateCard{InputPerM: 0.75, OutputPerM: 4.5}),
-	baseOnly("gemini-4-argon", true, RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1}),
-	baseOnly("gemini-4-carbon", true, RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1}),
+	{
+		BillingModel: "gemini-4-argon",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1}},
+			{EffectiveFrom: "2026-12-01", Base: RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.2}},
+		},
+	},
+	{
+		BillingModel: "gemini-4-carbon",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{Base: RateCard{InputPerM: 2, OutputPerM: 10, CacheReadPerM: 0.1}},
+			{EffectiveFrom: "2026-12-01", Base: RateCard{InputPerM: 4, OutputPerM: 20, CacheReadPerM: 0.2}},
+		},
+	},
 	baseOnly("gemini-4-hydrogen", true, RateCard{InputPerM: 1.5, OutputPerM: 7.5, CacheReadPerM: 0.075}),
 	baseOnly("gemini-4-neon", true, RateCard{InputPerM: 3, OutputPerM: 15, CacheReadPerM: 0.15}),
 	baseOnly("gemini-exp", true, RateCard{InputPerM: 0.3, OutputPerM: 2.5, CacheReadPerM: 0.03}),
@@ -568,7 +597,13 @@ var builtinBillingCatalog = []BillingModelPricing{
 			{EffectiveFrom: "2026-10-03T00:20:50+08:00", Base: RateCard{InputPerM: 0.66, OutputPerM: 1.98, CacheReadPerM: 0.022}, TagMultipliers: map[string]float64{"peak": 2}},
 		},
 	},
-	baseOnly("deepseek-v4.1-flash", true, RateCard{InputPerM: 0.15, OutputPerM: 0.6, CacheReadPerM: 0.003}),
+	{
+		BillingModel: "deepseek-v4.1-flash",
+		MatchPrefix:  true,
+		Versions: []PriceVersion{
+			{Base: RateCard{InputPerM: 0.15, OutputPerM: 0.6, CacheReadPerM: 0.003}, TagMultipliers: map[string]float64{"peak": 2}},
+		},
+	},
 	{
 		BillingModel: "deepseek-flash",
 		MatchPrefix:  true,
@@ -689,6 +724,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 	baseOnly("qwen3.8-max", true, RateCard{InputPerM: 2, OutputPerM: 6, CacheReadPerM: 0.25}),
 	baseOnly("qwen3.8-omni-flash", true, RateCard{InputPerM: 0.15, OutputPerM: 0.47, CacheReadPerM: 0.016}),
 	baseOnly("qwen4-max", true, RateCard{InputPerM: 1.5, OutputPerM: 4.5, CacheReadPerM: 0.075}),
+	baseOnly("qwen4-35b-a3b", true, RateCard{InputPerM: 0.06, OutputPerM: 0.36, CacheReadPerM: 0.003, CacheWritePerM: 0.075, CacheWrite1hPerM: 0.12}),
 	baseOnly("qwen3-coder", true, RateCard{InputPerM: 0.3, OutputPerM: 1.5, CacheReadPerM: 0.03}),
 	baseOnly("qwen3-plus", true, RateCard{InputPerM: 0.4, OutputPerM: 1.6, CacheReadPerM: 0.04}),
 	baseOnly("qwen3.5", true, RateCard{InputPerM: 0.4, OutputPerM: 1.6, CacheReadPerM: 0.04}),
@@ -710,6 +746,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 	baseOnly("glm-5.1", true, RateCard{InputPerM: 1.4, OutputPerM: 4.4, CacheReadPerM: 0.26}),
 	baseOnly("glm-5.2", true, RateCard{InputPerM: 1.4, OutputPerM: 4.4, CacheReadPerM: 0.26}),
 	baseOnly("glm-5.3", true, RateCard{InputPerM: 1.4, OutputPerM: 4.4, CacheReadPerM: 0.26}),
+	baseOnly("glm-5.4", true, RateCard{InputPerM: 1.4, OutputPerM: 4.4, CacheReadPerM: 0.26}),
 	{
 		BillingModel: "glm-5.3-flash",
 		MatchPrefix:  true,
@@ -746,6 +783,8 @@ var builtinBillingCatalog = []BillingModelPricing{
 	baseOnly("minimax-m2.7-highspeed", true, RateCard{InputPerM: 0.6, OutputPerM: 2.4, CacheReadPerM: 0.06, CacheWritePerM: 0.375}),
 	tieredBaseOnly("minimax-m3", true, RateCard{InputPerM: 0.3, OutputPerM: 1.2, CacheReadPerM: 0.06}, "ctx>512k", 2, 2),
 	baseOnly("minimax-m3.1-flash", true, RateCard{InputPerM: 0.15, OutputPerM: 0.6, CacheReadPerM: 0.015}),
+	baseOnly("minimax-m4", true, RateCard{InputPerM: 0.8, OutputPerM: 3.1, CacheReadPerM: 0.05}),
+	baseOnly("minimax-m4-highspeed", true, RateCard{InputPerM: 1.6, OutputPerM: 6.2, CacheReadPerM: 0.1}),
 
 	// xAI Grok
 	baseOnly("grok-2", false, RateCard{InputPerM: 2, OutputPerM: 10}),
@@ -845,4 +884,11 @@ var builtinBillingCatalog = []BillingModelPricing{
 			},
 		},
 	},
+
+	// Meta Muse
+	baseOnly("muse-ember-1.1", true, RateCard{InputPerM: 0.07, OutputPerM: 0.35, CacheReadPerM: 0.002}),
+	baseOnly("muse-ember", true, RateCard{InputPerM: 0.1, OutputPerM: 0.5, CacheReadPerM: 0.002}),
+
+	// Amazon Ergo
+	baseOnly("ergo-1.0", true, RateCard{InputPerM: 1, OutputPerM: 3, CacheReadPerM: 0.03, CacheWritePerM: 1.25}),
 }
