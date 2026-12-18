@@ -346,6 +346,7 @@ func (s *Service) runQRLongPoll(ctx context.Context, sess *qrLoginSession, lpURL
 		s.qrMu.Unlock()
 		return
 	}
+	s.clearRateLimit(sess.userID)
 
 	s.qrMu.Lock()
 	sess.status = "success"
@@ -547,7 +548,7 @@ func (s *Service) recordRateLimit(userID int64, err error) time.Duration {
 	}
 
 	var rlErr *CloudRateLimitError
-	if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 {
+	if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 && rlErr.RetryAfter > wait {
 		wait = rlErr.RetryAfter
 		if wait > cloudRateLimitMaxBackoff {
 			wait = cloudRateLimitMaxBackoff

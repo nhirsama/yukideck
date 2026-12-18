@@ -1157,3 +1157,34 @@ func TestHistoryImportFailsFastOn429(t *testing.T) {
 		t.Fatalf("expected account marked error with 429, got status=%q last_error=%q", acc.Status, acc.LastError)
 	}
 }
+
+func TestMihomeUserAgentAndRateLimitBodyParsing(t *testing.T) {
+	ua := mihomeUserAgentFor("ABCDEF0123456789")
+	if ua == "APP/com.xiaomi.mihome APPV/10.5.201" {
+		t.Fatalf("must not use bare blocked user agent: %q", ua)
+	}
+	if !strings.HasPrefix(ua, "Android-") || !strings.Contains(ua, "ABCDEF0123456789") || !strings.Contains(ua, "APP/com.xiaomi.mihome APPV/") {
+		t.Fatalf("unexpected formatted user agent: %q", ua)
+	}
+
+	raw := []byte(`{"code":-127, "message":"client withdraw","result":{"wait_second":30,"toast_message":"","current_nice":0,"current_thresh":0}}`)
+	rl := parseCloudRateLimitError("/v2/homeroom/gethome", "", raw, time.Now())
+	if rl.Code != -127 || rl.Message != "client withdraw" || rl.RetryAfter != 30*time.Second || rl.URI != "/v2/homeroom/gethome" {
+		t.Fatalf("unexpected parsed rate limit error: %+v", rl)
+	}
+	if !strings.Contains(rl.Error(), "client withdraw") || !strings.Contains(rl.Error(), "/v2/homeroom/gethome") {
+		t.Fatalf("expected informative error string, got %q", rl.Error())
+	}
+
+	// Ensure short server wait_second (30s) does not undercut exponential backoff (5m).
+	svc := NewService(newMemStore(), nil, &fakeCloudClient{}, &fakeNotifier{}, nil)
+	wait := svc.recordRateLimit(42, rl)
+	if wait != cloudRateLimitBaseBackoff {
+		t.Fatalf("expected floor backoff %s for short wait_second, got %s", cloudRateLimitBaseBackoff, wait)
+	}
+	// Longer server Retry-After (15m) should still be respected.
+	waitLong := svc.recordRateLimit(43, &CloudRateLimitError{RetryAfter: 15 * time.Minute})
+	if waitLong != 15*time.Minute {
+		t.Fatalf("expected server Retry-After 15m, got %s", waitLong)
+	}
+}

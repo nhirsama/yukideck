@@ -34,7 +34,7 @@ const (
 	passportBaseURL   = "https://account.xiaomi.com"
 	miotSpecBaseURL   = "https://miot-spec.org"
 	miotSpecHomeBase  = "https://home.miot-spec.com"
-	mihomeUserAgent   = "APP/com.xiaomi.mihome APPV/10.5.201"
+	mihomeAppVersion  = "10.6.204"
 	maxCloudRespBytes = 10 << 20 // 10 MiB guardrail
 	maxIconBytes      = 2 << 20  // 2 MiB guardrail
 )
@@ -47,17 +47,57 @@ var (
 
 type CloudRateLimitError struct {
 	RetryAfter time.Duration
+	Code       int
+	Message    string
+	URI        string
 }
 
 func (e *CloudRateLimitError) Error() string {
-	if e.RetryAfter > 0 {
-		return fmt.Sprintf("mijia cloud HTTP 429 (retry after %s)", e.RetryAfter.Round(time.Second))
+	var details []string
+	if e.Code != 0 || e.Message != "" {
+		if e.Message != "" {
+			details = append(details, fmt.Sprintf("code %d: %s", e.Code, e.Message))
+		} else {
+			details = append(details, fmt.Sprintf("code %d", e.Code))
+		}
 	}
-	return "mijia cloud HTTP 429"
+	if e.RetryAfter > 0 {
+		details = append(details, fmt.Sprintf("retry after %s", e.RetryAfter.Round(time.Second)))
+	}
+	base := "mijia cloud HTTP 429"
+	if e.URI != "" {
+		base += " on " + e.URI
+	}
+	if len(details) > 0 {
+		return fmt.Sprintf("%s (%s)", base, strings.Join(details, ", "))
+	}
+	return base
 }
 
 func (e *CloudRateLimitError) Unwrap() error {
 	return ErrRateLimited
+}
+
+func parseCloudRateLimitError(uri, retryAfterHeader string, body []byte, now time.Time) *CloudRateLimitError {
+	rl := &CloudRateLimitError{
+		RetryAfter: parseRetryAfter(retryAfterHeader, now),
+		URI:        uri,
+	}
+	var env struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Result  struct {
+			WaitSecond int `json:"wait_second"`
+		} `json:"result"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &env) == nil {
+		rl.Code = env.Code
+		rl.Message = strings.TrimSpace(env.Message)
+		if rl.RetryAfter <= 0 && env.Result.WaitSecond > 0 {
+			rl.RetryAfter = time.Duration(env.Result.WaitSecond) * time.Second
+		}
+	}
+	return rl
 }
 
 func parseRetryAfter(header string, now time.Time) time.Duration {
@@ -308,8 +348,9 @@ type cachedIconURL struct {
 }
 
 type HTTPMijiaClient struct {
-	httpClient *http.Client
-	timeout    time.Duration
+	httpClient      *http.Client
+	timeout         time.Duration
+	defaultDeviceID string
 
 	specMu    sync.RWMutex
 	specCache map[string]cachedSpec
@@ -326,11 +367,27 @@ func NewHTTPMijiaClient(timeout time.Duration) *HTTPMijiaClient {
 		timeout = 15 * time.Second
 	}
 	return &HTTPMijiaClient{
-		httpClient: &http.Client{Timeout: timeout},
-		timeout:    timeout,
-		specCache:  make(map[string]cachedSpec),
-		iconCache:  make(map[string]cachedIconURL),
+		httpClient:      &http.Client{Timeout: timeout},
+		timeout:         timeout,
+		defaultDeviceID: generateDeviceID(),
+		specCache:       make(map[string]cachedSpec),
+		iconCache:       make(map[string]cachedIconURL),
 	}
+}
+
+func mihomeUserAgentFor(deviceID string) string {
+	id := strings.TrimSpace(deviceID)
+	if id == "" {
+		id = "DEFAULT000000001"
+	}
+	return fmt.Sprintf("Android-14-%s-Xiaomi-14-136-%s APP/com.xiaomi.mihome APPV/%s", mihomeAppVersion, id, mihomeAppVersion)
+}
+
+func (c *HTTPMijiaClient) userAgent(deviceID string) string {
+	if strings.TrimSpace(deviceID) != "" {
+		return mihomeUserAgentFor(deviceID)
+	}
+	return mihomeUserAgentFor(c.defaultDeviceID)
 }
 
 func (c *HTTPMijiaClient) StartQRLogin(ctx context.Context) (*QRLoginInit, error) {
@@ -339,7 +396,7 @@ func (c *HTTPMijiaClient) StartQRLogin(ctx context.Context) (*QRLoginInit, error
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", mihomeUserAgent)
+	req.Header.Set("User-Agent", c.userAgent(""))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request qr loginUrl: %w", err)
@@ -376,7 +433,7 @@ func (c *HTTPMijiaClient) DownloadQRImage(ctx context.Context, qrURL string) ([]
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", mihomeUserAgent)
+	req.Header.Set("User-Agent", c.userAgent(""))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -404,7 +461,7 @@ func (c *HTTPMijiaClient) WaitQRLogin(ctx context.Context, lpURL string, timeout
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("User-Agent", mihomeUserAgent)
+		req.Header.Set("User-Agent", c.userAgent(""))
 		resp, err := lpClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -483,7 +540,7 @@ func (c *HTTPMijiaClient) CompleteServiceLogin(ctx context.Context, creds *Store
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", mihomeUserAgent)
+	req.Header.Set("User-Agent", c.userAgent(creds.DeviceID))
 	req.AddCookie(&http.Cookie{Name: "passToken", Value: creds.PassToken})
 	req.AddCookie(&http.Cookie{Name: "userId", Value: creds.UserID})
 
@@ -521,7 +578,7 @@ func (c *HTTPMijiaClient) RenewSession(ctx context.Context, creds StoredCredenti
 	if err != nil {
 		return creds, err
 	}
-	req.Header.Set("User-Agent", mihomeUserAgent)
+	req.Header.Set("User-Agent", c.userAgent(creds.DeviceID))
 	req.AddCookie(&http.Cookie{Name: "passToken", Value: creds.PassToken})
 	req.AddCookie(&http.Cookie{Name: "userId", Value: creds.UserID})
 	req.AddCookie(&http.Cookie{Name: "deviceId", Value: creds.DeviceID})
@@ -602,7 +659,7 @@ func (c *HTTPMijiaClient) callCloud(ctx context.Context, country string, creds S
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", mihomeUserAgent)
+	req.Header.Set("User-Agent", c.userAgent(creds.DeviceID))
 	req.Header.Set("x-xiaomi-protocal-flag-cli", "PROTOCAL-HTTP2")
 	req.Header.Set("MIOT-ENCRYPT-ALGORITHM", "ENCRYPT-RC4")
 	req.Header.Set("Accept-Encoding", "identity")
@@ -634,9 +691,7 @@ func (c *HTTPMijiaClient) callCloud(ctx context.Context, country string, creds S
 		return nil, ErrUnauthorized
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, &CloudRateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-		}
+		return nil, parseCloudRateLimitError(uri, resp.Header.Get("Retry-After"), raw, time.Now())
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("mijia cloud HTTP %d", resp.StatusCode)
