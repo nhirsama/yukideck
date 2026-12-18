@@ -86,6 +86,14 @@ type PresignInput struct {
 	Stripped    bool   `json:"stripped"`
 }
 
+type ReplacePresignInput struct {
+	Key         string `json:"key"`
+	FileName    string `json:"file_name"`
+	ContentType string `json:"content_type"`
+	SHA256      string `json:"sha256"`
+	Stripped    bool   `json:"stripped"`
+}
+
 type PresignedPut struct {
 	URL     string            `json:"url"`
 	Method  string            `json:"method"`

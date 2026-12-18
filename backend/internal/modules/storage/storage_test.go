@@ -515,3 +515,147 @@ func TestGalleryGroupingAndDimensionCache(t *testing.T) {
 		t.Fatalf("expected orphan dim cache key to be cleaned up")
 	}
 }
+
+func TestReplaceFileSameFormatAndCacheSync(t *testing.T) {
+	box, _ := crypto.NewBox(bytes.Repeat([]byte{0x66}, 32))
+	store := &memConfigStore{cfgs: map[int64]ConfigRecord{}}
+	bucket := newMemBucket()
+	svc := NewService(store, box, func(PlainConfig) (Bucket, error) { return bucket, nil }, 1)
+	ctx := context.Background()
+
+	_, err := svc.SaveConfig(ctx, 1, SaveConfigInput{
+		Endpoint:      "https://acct.r2.cloudflarestorage.com",
+		Region:        "auto",
+		Bucket:        "replace-bucket",
+		AccessKey:     "AKIA_TEST",
+		SecretKey:     "SECRET_KEY_123456",
+		PublicBaseURL: "https://img.example.com",
+		HashLength:    16,
+		UploadMode:    UploadModeDirect,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	origPNG := buildSizedPNG(640, 480)
+	_ = bucket.Put(ctx, "blog/cover.png", origPNG, "image/png", nil)
+	_ = store.UpsertObjectDims(ctx, 1, []ObjectDimRecord{{
+		Key:      "blog/cover.png",
+		ByteSize: int64(len(origPNG)),
+		Width:    640,
+		Height:   480,
+	}})
+	_ = bucket.Put(ctx, "photos/a.jpg", buildTestJPEGWithExifAndComment(), "image/jpeg", nil)
+	_ = bucket.Put(ctx, "docs/spec.txt", []byte("v1"), "text/plain; charset=utf-8", nil)
+
+	// 1. Direct replace rejects folder, non-existent file, and mismatched format
+	if _, err := svc.PresignDirectReplace(ctx, 1, ReplacePresignInput{
+		Key: "blog/", FileName: "x.png", ContentType: "image/png",
+	}); err == nil {
+		t.Fatalf("expected error for folder replace")
+	}
+	if _, err := svc.PresignDirectReplace(ctx, 1, ReplacePresignInput{
+		Key: "blog/missing.png", FileName: "x.png", ContentType: "image/png",
+	}); err == nil {
+		t.Fatalf("expected error for non-existent target")
+	}
+	if _, err := svc.PresignDirectReplace(ctx, 1, ReplacePresignInput{
+		Key: "blog/cover.png", FileName: "new.webp", ContentType: "image/webp",
+	}); err == nil {
+		t.Fatalf("expected error for mismatched format .webp -> .png")
+	}
+
+	// 2. Direct replace accepts same format and .jpeg -> .jpg equivalence while keeping exact URL
+	resPNG, err := svc.PresignDirectReplace(ctx, 1, ReplacePresignInput{
+		Key: "blog/cover.png", FileName: "clipboard.png", ContentType: "image/png", Stripped: true,
+	})
+	if err != nil {
+		t.Fatalf("PresignDirectReplace png: %v", err)
+	}
+	if resPNG.File.Key != "blog/cover.png" || resPNG.File.URL != "https://img.example.com/blog/cover.png" {
+		t.Fatalf("expected unchanged key/url, got %+v", resPNG.File)
+	}
+
+	resJPG, err := svc.PresignDirectReplace(ctx, 1, ReplacePresignInput{
+		Key: "photos/a.jpg", FileName: "updated.jpeg", ContentType: "image/jpeg",
+	})
+	if err != nil {
+		t.Fatalf("PresignDirectReplace jpeg->jpg: %v", err)
+	}
+	if resJPG.File.URL != "https://img.example.com/photos/a.jpg" {
+		t.Fatalf("expected unchanged jpg url, got %s", resJPG.File.URL)
+	}
+
+	// 3. Proxy replace rejects format mismatch, accepts same format, updates content & dims cache
+	if _, err := svc.ProxyReplace(ctx, 1, "blog/cover.png", buildTestJPEGWithExifAndComment(), "a.jpg", "image/jpeg", false); err == nil {
+		t.Fatalf("expected proxy replace format mismatch error")
+	}
+
+	newPNG := buildSizedPNG(1280, 720)
+	replaced, err := svc.ProxyReplace(ctx, 1, "blog/cover.png", newPNG, "new-cover.png", "image/png", false)
+	if err != nil {
+		t.Fatalf("ProxyReplace png: %v", err)
+	}
+	if replaced.Key != "blog/cover.png" || replaced.URL != "https://img.example.com/blog/cover.png" {
+		t.Fatalf("expected unchanged key/url after proxy replace, got %+v", replaced)
+	}
+	if replaced.Width != 1280 || replaced.Height != 720 || replaced.Size != int64(len(newPNG)) {
+		t.Fatalf("expected updated dims 1280x720 and size %d, got %+v", len(newPNG), replaced)
+	}
+	dimsMap, _ := store.ListObjectDims(ctx, 1)
+	if d := dimsMap["blog/cover.png"]; d.Width != 1280 || d.Height != 720 || d.ByteSize != int64(len(newPNG)) {
+		t.Fatalf("expected PG dims cache updated, got %+v", d)
+	}
+
+	// 4. Proxy replace of non-image file works with same extension and strips stale dims if any
+	_ = store.UpsertObjectDims(ctx, 1, []ObjectDimRecord{{Key: "docs/spec.txt", ByteSize: 2, Width: 10, Height: 10}})
+	replacedTxt, err := svc.ProxyReplace(ctx, 1, "docs/spec.txt", []byte("version 2"), "next.txt", "text/plain", false)
+	if err != nil {
+		t.Fatalf("ProxyReplace txt: %v", err)
+	}
+	if replacedTxt.URL != "https://img.example.com/docs/spec.txt" || replacedTxt.Size != 9 {
+		t.Fatalf("unexpected txt replace result: %+v", replacedTxt)
+	}
+	dimsMap, _ = store.ListObjectDims(ctx, 1)
+	if _, exists := dimsMap["docs/spec.txt"]; exists {
+		t.Fatalf("expected stale dim cache entry for non-image file to be deleted")
+	}
+
+	// 5. HTTP handler /replace enforces 413 guardrail and returns 200 on valid replace
+	h := NewHandler(svc, 1<<20, nil)
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(auth.WithUser(req.Context(), &auth.User{ID: 1})))
+		})
+	})
+	h.RegisterRoutes(r)
+
+	var bigBody bytes.Buffer
+	mwBig := multipart.NewWriter(&bigBody)
+	_ = mwBig.WriteField("key", "docs/spec.txt")
+	fwBig, _ := mwBig.CreateFormFile("file", "big.txt")
+	_, _ = fwBig.Write(bytes.Repeat([]byte("a"), (1<<20)+1024))
+	_ = mwBig.Close()
+	reqBig := httptest.NewRequest(http.MethodPost, "/replace", &bigBody)
+	reqBig.Header.Set("Content-Type", mwBig.FormDataContentType())
+	recBig := httptest.NewRecorder()
+	r.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized proxy replace, got %d %s", recBig.Code, recBig.Body.String())
+	}
+
+	var okBody bytes.Buffer
+	mwOK := multipart.NewWriter(&okBody)
+	_ = mwOK.WriteField("key", "docs/spec.txt")
+	fwOK, _ := mwOK.CreateFormFile("file", "v3.txt")
+	_, _ = fwOK.Write([]byte("version 3"))
+	_ = mwOK.Close()
+	reqOK := httptest.NewRequest(http.MethodPost, "/replace", &okBody)
+	reqOK.Header.Set("Content-Type", mwOK.FormDataContentType())
+	recOK := httptest.NewRecorder()
+	r.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid proxy replace, got %d %s", recOK.Code, recOK.Body.String())
+	}
+}

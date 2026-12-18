@@ -3,8 +3,10 @@ import {
   computeSha256Hex,
   extractImageDimensions,
   getExtension,
+  removeCachedDimensions,
   saveCachedDimensionsBatch,
   stripImageMetadata,
+  validateSameReplacementFormat,
 } from './metadata';
 import type {
   BucketGalleryListing,
@@ -16,6 +18,7 @@ import type {
   PathItem,
   PresignResult,
   RenameEntryResponse,
+  ReplacePresignInput,
   SaveConfigInput,
 } from './api.gen';
 
@@ -33,6 +36,7 @@ export type {
   PresignInput,
   PresignResult,
   RenameEntryResponse,
+  ReplacePresignInput,
 } from './api.gen';
 
 export const storageApi = {
@@ -158,6 +162,89 @@ export const storageApi = {
     });
     if (dims && res.file.url) {
       saveCachedDimensionsBatch({ [res.file.url]: [dims.width, dims.height] });
+    }
+    return res.file;
+  },
+
+  /**
+   * Replaces an existing file's content in place while keeping its object key & public URL unchanged.
+   * Only same-format replacements are permitted; respects direct/proxy upload_mode and updates local dims cache.
+   */
+  async replaceFile(target: FileEntry, file: File, cfg: ConfigView): Promise<FileEntry> {
+    const check = validateSameReplacementFormat(target.name, target.content_type, file);
+    if (!check.ok) {
+      throw new Error(check.reason);
+    }
+    if (cfg.upload_mode === 'proxy' && file.size > cfg.proxy_max_mb * 1024 * 1024) {
+      throw new Error(`中转模式下单文件不能超过服务器安全上限 (${cfg.proxy_max_mb} MB)，大文件请切换为直传模式`);
+    }
+
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
+    const { data: cleanBytes, stripped } = stripImageMetadata(rawBytes);
+    const dims = extractImageDimensions(cleanBytes);
+    const contentType = file.type || target.content_type || 'application/octet-stream';
+
+    if (cfg.upload_mode === 'direct') {
+      const fullHash = await computeSha256Hex(cleanBytes);
+      const payload: ReplacePresignInput = {
+        key: target.key,
+        file_name: file.name || target.name,
+        content_type: contentType,
+        sha256: fullHash,
+        stripped,
+      };
+      const presigned = await request<PresignResult>('/api/v1/storage/replace/presign', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      const putRes = await fetch(presigned.url, {
+        method: presigned.method || 'PUT',
+        headers: presigned.headers,
+        body: cleanBytes,
+      });
+      if (!putRes.ok) {
+        throw new Error(`直传替换对象存储失败 (${putRes.status})，请检查存储桶 CORS 配置`);
+      }
+
+      if (dims) {
+        saveCachedDimensionsBatch({ [target.url]: [dims.width, dims.height] });
+        void storageApi
+          .saveDimensions([
+            {
+              key: target.key,
+              size: cleanBytes.byteLength,
+              width: dims.width,
+              height: dims.height,
+            },
+          ])
+          .catch(() => {});
+      } else {
+        removeCachedDimensions([target.key, target.url]);
+      }
+
+      return {
+        ...presigned.file,
+        size: cleanBytes.byteLength,
+        width: dims?.width,
+        height: dims?.height,
+      };
+    }
+
+    // Proxy mode
+    const form = new FormData();
+    form.append('file', new Blob([cleanBytes], { type: contentType }), file.name || target.name);
+    form.append('key', target.key);
+    form.append('stripped', String(stripped));
+    const res = await request<{ ok: boolean; file: FileEntry }>('/api/v1/storage/replace', {
+      method: 'POST',
+      headers: { 'X-Metadata-Stripped': String(stripped) },
+      body: form,
+    });
+    if (dims) {
+      saveCachedDimensionsBatch({ [target.url]: [dims.width, dims.height] });
+    } else {
+      removeCachedDimensions([target.key, target.url]);
     }
     return res.file;
   },

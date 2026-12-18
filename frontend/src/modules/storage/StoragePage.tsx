@@ -10,6 +10,7 @@ import {
   Layers,
   Link2,
   Pencil,
+  RefreshCw,
   Search,
   Settings,
   ShieldCheck,
@@ -22,6 +23,7 @@ import { useToast } from '@/components/Toast';
 import { Tooltip } from '@/components/Tooltip';
 import {
   storageApi,
+  type BucketGalleryListing,
   type FileEntry,
   type ObjectDimensionInput,
   type PathItem,
@@ -29,13 +31,19 @@ import {
 } from './api';
 import { PathNavigatorContent } from './components/PathNavigator';
 import { PrefixSection } from './components/PrefixSection';
+import { ReplaceFileModal } from './components/ReplaceFileModal';
 import { StorageLightbox } from './components/StorageLightbox';
 import {
   buildPathTree,
   formatPrefixLabel,
   getFileDimensions,
 } from './justifiedLayout';
-import { loadCachedDimensions, saveCachedDimensionsBatch } from './metadata';
+import {
+  buildPreviewUrl,
+  loadCachedDimensions,
+  removeCachedDimensions,
+  saveCachedDimensionsBatch,
+} from './metadata';
 import { useStoragePointerMove } from './useStoragePointerMove';
 
 function formatBytes(bytes: number): string {
@@ -62,12 +70,14 @@ export default function StoragePage() {
   const [selected, setSelected] = useState<Map<string, PathItem>>(new Map());
   const [dragging, setDragging] = useState(false);
   const [lightboxKey, setLightboxKey] = useState<string | null>(null);
+  const [replaceTarget, setReplaceTarget] = useState<FileEntry | null>(null);
   const [moveModalOpen, setMoveModalOpen] = useState(false);
   const [mobileActionFile, setMobileActionFile] = useState<FileEntry | null>(null);
   const [dimsMap, setDimsMap] = useState<Record<string, [number, number]>>(() =>
     loadCachedDimensions(),
   );
   const [loadedUrls, setLoadedUrls] = useState<Record<string, true>>({});
+  const [previewVersions, setPreviewVersions] = useState<Record<string, number>>({});
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [galleryWidth, setGalleryWidth] = useState<number>(() =>
     typeof window === 'undefined' ? 920 : Math.min(960, Math.max(320, window.innerWidth - 320)),
@@ -308,8 +318,8 @@ export default function StoragePage() {
   }, []);
 
   const handleImageLoaded = useCallback(
-    (file: FileEntry, naturalWidth: number, naturalHeight: number) => {
-      setLoadedUrls((prev) => (prev[file.url] ? prev : { ...prev, [file.url]: true }));
+    (file: FileEntry, previewSrc: string, naturalWidth: number, naturalHeight: number) => {
+      setLoadedUrls((prev) => (prev[previewSrc] ? prev : { ...prev, [previewSrc]: true }));
       if (naturalWidth <= 0 || naturalHeight <= 0) return;
 
       const serverMatched = file.width === naturalWidth && file.height === naturalHeight;
@@ -410,7 +420,7 @@ export default function StoragePage() {
 
   // Global Ctrl+V paste upload -> always targets current active/focused path!
   useEffect(() => {
-    if (!cfg?.configured) return;
+    if (!cfg?.configured || replaceTarget !== null) return;
     const onPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -427,7 +437,57 @@ export default function StoragePage() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [cfg?.configured, handleUploadFiles, effectiveUploadPrefix]);
+  }, [cfg?.configured, replaceTarget, handleUploadFiles, effectiveUploadPrefix]);
+
+  const handleFileReplaced = useCallback(
+    (updated: FileEntry) => {
+      setReplaceTarget(null);
+      setPreviewVersions((prev) => ({ ...prev, [updated.key]: Date.now() }));
+      if (updated.width && updated.height && updated.width > 0 && updated.height > 0) {
+        const nextPair: [number, number] = [updated.width, updated.height];
+        saveCachedDimensionsBatch({ [updated.url]: nextPair });
+        setDimsMap((prev) => ({
+          ...prev,
+          [updated.key]: nextPair,
+          [updated.url]: nextPair,
+        }));
+      } else {
+        removeCachedDimensions([updated.key, updated.url]);
+        setDimsMap((prev) => {
+          if (!(updated.key in prev) && !(updated.url in prev)) return prev;
+          const next = { ...prev };
+          delete next[updated.key];
+          delete next[updated.url];
+          return next;
+        });
+      }
+      qc.setQueryData<BucketGalleryListing>(['storage', 'gallery'], (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          groups: prev.groups.map((g) => ({
+            ...g,
+            files: g.files.map((f) =>
+              f.key === updated.key
+                ? {
+                    ...f,
+                    size: updated.size,
+                    uploaded: updated.uploaded,
+                    content_type: updated.content_type,
+                    metadata_stripped: updated.metadata_stripped,
+                    width: updated.width,
+                    height: updated.height,
+                  }
+                : f,
+            ),
+          })),
+        };
+      });
+      void qc.invalidateQueries({ queryKey: ['storage'] });
+      showToast('已替换文件内容，更改可能需要一段时间才能生效');
+    },
+    [qc, showToast],
+  );
 
   const createFolderMut = useMutation({
     mutationFn: (path: string) => storageApi.createFolder(path),
@@ -893,6 +953,7 @@ export default function StoragePage() {
                   containerWidth={galleryWidth}
                   dimsMap={dimsMap}
                   loadedUrls={loadedUrls}
+                  previewVersions={previewVersions}
                   selected={selected}
                   copiedUrl={copiedUrl}
                   isActive={effectiveUploadPrefix === group.prefix}
@@ -914,6 +975,7 @@ export default function StoragePage() {
                   onOpenLightbox={(file) => setLightboxKey(file.key)}
                   onCopyLink={(url) => void copyLink(url)}
                   onRenameFile={handleRenameFile}
+                  onReplaceFile={setReplaceTarget}
                   onOpenMobileActions={setMobileActionFile}
                   onImageLoaded={handleImageLoaded}
                 />
@@ -1107,6 +1169,18 @@ export default function StoragePage() {
                 onClick={() => {
                   const target = mobileActionFile;
                   setMobileActionFile(null);
+                  setReplaceTarget(target);
+                }}
+                className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm text-zinc-700 active:bg-zinc-100"
+              >
+                <RefreshCw className="h-4 w-4 text-zinc-400" />
+                替换内容
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = mobileActionFile;
+                  setMobileActionFile(null);
                   handleRenameFile(target);
                 }}
                 className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm text-zinc-700 active:bg-zinc-100"
@@ -1123,10 +1197,15 @@ export default function StoragePage() {
       {activeLightbox && lightboxIdx !== null && (
         <StorageLightbox
           image={activeLightbox}
+          previewUrl={buildPreviewUrl(
+            activeLightbox.url,
+            previewVersions[activeLightbox.key] ?? activeLightbox.uploaded,
+          )}
           dims={activeLightboxDims}
           index={lightboxIdx}
           total={allVisibleImages.length}
           copiedUrl={copiedUrl}
+          disableShortcuts={replaceTarget !== null}
           onClose={() => setLightboxKey(null)}
           onPrev={() => {
             if (lightboxIdx > 0) setLightboxKey(allVisibleImages[lightboxIdx - 1].key);
@@ -1137,6 +1216,22 @@ export default function StoragePage() {
             }
           }}
           onCopyLink={(url) => void copyLink(url)}
+          onReplaceFile={setReplaceTarget}
+        />
+      )}
+
+      {/* Replace File Content Modal (Same-format overwrite keeping direct URL unchanged) */}
+      {replaceTarget && (
+        <ReplaceFileModal
+          file={replaceTarget}
+          previewUrl={buildPreviewUrl(
+            replaceTarget.url,
+            previewVersions[replaceTarget.key] ?? replaceTarget.uploaded,
+          )}
+          dims={getFileDimensions(replaceTarget, dimsMap)}
+          cfg={cfg}
+          onClose={() => setReplaceTarget(null)}
+          onReplaced={handleFileReplaced}
         />
       )}
     </div>

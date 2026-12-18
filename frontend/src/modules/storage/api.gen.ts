@@ -79,6 +79,13 @@ export interface PresignInput {
   sha256: string;
   stripped: boolean;
 }
+export interface ReplacePresignInput {
+  key: string;
+  file_name: string;
+  content_type: string;
+  sha256: string;
+  stripped: boolean;
+}
 export interface PresignedPut {
   url: string;
   method: string;

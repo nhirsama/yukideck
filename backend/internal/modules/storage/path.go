@@ -137,6 +137,57 @@ func GetLowerExtension(filename string) string {
 	return ""
 }
 
+func NormalizeFormatExtension(ext string) string {
+	e := strings.ToLower(strings.TrimSpace(ext))
+	if e == ".jpeg" {
+		return ".jpg"
+	}
+	return e
+}
+
+func ResolveReplacementExtension(fileName, contentType string) string {
+	ext := GetLowerExtension(fileName)
+	if ext == "" {
+		ext = GuessExtensionFromMime(contentType)
+	}
+	return NormalizeFormatExtension(ext)
+}
+
+func NormalizeMimeType(mimeType string) string {
+	clean := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	if clean == "image/jpg" {
+		return "image/jpeg"
+	}
+	return clean
+}
+
+func ValidateSameFormat(targetKey, targetContentType, newFileName, newContentType string) error {
+	targetExt := NormalizeFormatExtension(GetLowerExtension(targetKey))
+	newExt := ResolveReplacementExtension(newFileName, newContentType)
+
+	if targetExt != "" {
+		if newExt == "" {
+			return errors.New("仅支持同格式替换，目标格式为 " + targetExt)
+		}
+		if newExt != targetExt {
+			return errors.New("仅支持同格式替换：目标格式为 " + targetExt + "，新文件为 " + newExt)
+		}
+		return nil
+	}
+
+	if newExt != "" {
+		return errors.New("仅支持同格式替换：目标文件无扩展名，不支持使用 " + newExt + " 文件替换")
+	}
+	targetMime := NormalizeMimeType(targetContentType)
+	newMime := NormalizeMimeType(newContentType)
+	if targetMime != "" && targetMime != "application/octet-stream" &&
+		newMime != "" && newMime != "application/octet-stream" &&
+		targetMime != newMime {
+		return errors.New("仅支持同格式替换：目标类型为 " + targetMime + "，新文件为 " + newMime)
+	}
+	return nil
+}
+
 func GuessExtensionFromMime(mimeType string) string {
 	clean := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
 	if clean == "" {

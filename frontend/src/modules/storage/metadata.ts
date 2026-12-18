@@ -246,7 +246,21 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/gif': '.gif',
   'image/svg+xml': '.svg',
   'image/avif': '.avif',
+  'image/bmp': '.bmp',
+  'image/x-icon': '.ico',
   'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'application/json': '.json',
+  'application/zip': '.zip',
+  'application/x-tar': '.tar',
+  'application/gzip': '.gz',
+  'application/x-7z-compressed': '.7z',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'audio/mpeg': '.mp3',
+  'audio/wav': '.wav',
+  'audio/ogg': '.ogg',
 };
 
 export function getExtension(filename: string, mime?: string): string {
@@ -260,6 +274,92 @@ export function getExtension(filename: string, mime?: string): string {
     if (MIME_TO_EXT[clean]) return MIME_TO_EXT[clean];
   }
   return '';
+}
+
+export function normalizeFormatExtension(ext: string): string {
+  const clean = ext.trim().toLowerCase();
+  return clean === '.jpeg' ? '.jpg' : clean;
+}
+
+export function getFileFormatExtension(filename: string, mime?: string): string {
+  return normalizeFormatExtension(getExtension(filename, mime));
+}
+
+export function formatExpectedExtensionLabel(filename: string, contentType?: string): string {
+  const ext = getFileFormatExtension(filename);
+  if (ext === '.jpg') return '.jpg / .jpeg';
+  if (ext) return ext;
+  const cleanMime = (contentType || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime && cleanMime !== 'application/octet-stream') return cleanMime;
+  return '无扩展名文件';
+}
+
+export function buildAcceptAttribute(filename: string, contentType?: string): string {
+  const ext = getFileFormatExtension(filename);
+  if (ext === '.jpg') return '.jpg,.jpeg,image/jpeg';
+  if (ext) {
+    const cleanMime = (contentType || '').split(';')[0].trim().toLowerCase();
+    return cleanMime && cleanMime !== 'application/octet-stream' ? `${ext},${cleanMime}` : ext;
+  }
+  return '';
+}
+
+function normalizeMime(mime?: string): string {
+  const clean = (mime || '').split(';')[0].trim().toLowerCase();
+  return clean === 'image/jpg' ? 'image/jpeg' : clean;
+}
+
+export function validateSameReplacementFormat(
+  targetName: string,
+  targetContentType: string,
+  newFile: File,
+): { ok: true } | { ok: false; reason: string } {
+  const targetExt = getFileFormatExtension(targetName);
+  const newExt = getFileFormatExtension(newFile.name, newFile.type);
+
+  if (targetExt) {
+    if (!newExt) {
+      return {
+        ok: false,
+        reason: `仅支持同格式替换，请选择 ${formatExpectedExtensionLabel(targetName, targetContentType)} 文件`,
+      };
+    }
+    if (newExt !== targetExt) {
+      return {
+        ok: false,
+        reason: `格式不匹配：原文件为 ${formatExpectedExtensionLabel(targetName, targetContentType)}，新文件为 ${newExt}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  if (newExt) {
+    return {
+      ok: false,
+      reason: `格式不匹配：原文件无扩展名，不支持使用 ${newExt} 文件替换`,
+    };
+  }
+  const targetMime = normalizeMime(targetContentType);
+  const newMime = normalizeMime(newFile.type);
+  if (
+    targetMime &&
+    targetMime !== 'application/octet-stream' &&
+    newMime &&
+    newMime !== 'application/octet-stream' &&
+    targetMime !== newMime
+  ) {
+    return {
+      ok: false,
+      reason: `格式不匹配：原文件类型为 ${targetMime}，新文件为 ${newMime}`,
+    };
+  }
+  return { ok: true };
+}
+
+export function buildPreviewUrl(url: string, version?: string | number): string {
+  if (!url || version === undefined || version === null || version === '') return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(String(version))}`;
 }
 
 /**
@@ -383,5 +483,24 @@ export function saveCachedDimensionsBatch(entries: Record<string, [number, numbe
     }
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+export function removeCachedDimensions(keys: string[]): void {
+  if (keys.length === 0) return;
+  try {
+    const current = loadCachedDimensions();
+    let changed = false;
+    for (const k of keys) {
+      if (k in current) {
+        delete current[k];
+        changed = true;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(DIMS_STORAGE_KEY, JSON.stringify(current));
+    }
+  } catch {
+    // Ignore storage errors
   }
 }

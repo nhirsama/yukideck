@@ -10,6 +10,7 @@ import {
   Link2,
   MoreHorizontal,
   Pencil,
+  RefreshCw,
   ShieldCheck,
   Square,
   Upload,
@@ -22,6 +23,7 @@ import {
   getFileDimensions,
   isTransparentCapableImage,
 } from '../justifiedLayout';
+import { buildPreviewUrl } from '../metadata';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -34,6 +36,7 @@ export interface PrefixSectionProps {
   containerWidth: number;
   dimsMap: Record<string, [number, number]>;
   loadedUrls: Record<string, true>;
+  previewVersions: Record<string, number>;
   selected: Map<string, PathItem>;
   copiedUrl: string | null;
   isActive: boolean;
@@ -52,8 +55,9 @@ export interface PrefixSectionProps {
   onOpenLightbox: (file: FileEntry) => void;
   onCopyLink: (url: string) => void;
   onRenameFile: (file: FileEntry) => void;
+  onReplaceFile: (file: FileEntry) => void;
   onOpenMobileActions: (file: FileEntry) => void;
-  onImageLoaded: (file: FileEntry, naturalWidth: number, naturalHeight: number) => void;
+  onImageLoaded: (file: FileEntry, previewSrc: string, naturalWidth: number, naturalHeight: number) => void;
 }
 
 export const PrefixSection = memo(function PrefixSection({
@@ -61,6 +65,7 @@ export const PrefixSection = memo(function PrefixSection({
   containerWidth,
   dimsMap,
   loadedUrls,
+  previewVersions,
   selected,
   copiedUrl,
   isActive,
@@ -79,6 +84,7 @@ export const PrefixSection = memo(function PrefixSection({
   onOpenLightbox,
   onCopyLink,
   onRenameFile,
+  onReplaceFile,
   onOpenMobileActions,
   onImageLoaded,
 }: PrefixSectionProps) {
@@ -402,7 +408,11 @@ export const PrefixSection = memo(function PrefixSection({
                   {row.tiles.map((tile) => {
                     const file = tile.file;
                     const isSel = selected.has(`file:${file.key}`);
-                    const isLoaded = Boolean(loadedUrls[file.url]);
+                    const previewSrc = buildPreviewUrl(
+                      file.url,
+                      previewVersions[file.key] ?? file.uploaded,
+                    );
+                    const isLoaded = Boolean(loadedUrls[previewSrc]);
                     const isDraggingTile = Boolean(draggingKeys?.has(file.key));
                     const isTransparent = isTransparentCapableImage(file);
                     const dims = getFileDimensions(file, dimsMap);
@@ -441,7 +451,7 @@ export const PrefixSection = memo(function PrefixSection({
                             }`}
                           >
                             <img
-                              src={file.url}
+                              src={previewSrc}
                               alt={file.name}
                               draggable={false}
                               loading="lazy"
@@ -450,7 +460,7 @@ export const PrefixSection = memo(function PrefixSection({
                               height={dims?.[1]}
                               onLoad={(e) => {
                                 const img = e.currentTarget;
-                                onImageLoaded(file, img.naturalWidth, img.naturalHeight);
+                                onImageLoaded(file, previewSrc, img.naturalWidth, img.naturalHeight);
                               }}
                               className={`block h-full w-full object-contain transition-all duration-300 group-hover:scale-[1.018] ${
                                 isLoaded ? 'opacity-100' : 'opacity-0'
@@ -507,6 +517,15 @@ export const PrefixSection = memo(function PrefixSection({
                               ) : (
                                 <Link2 className="h-3 w-3" />
                               )}
+                            </button>
+                          </Tooltip>
+                          <Tooltip content="替换内容">
+                            <button
+                              type="button"
+                              onClick={() => onReplaceFile(file)}
+                              className="h-6 w-6 rounded-full bg-black/35 hover:bg-black/55 text-white/95 backdrop-blur-[2px] flex items-center justify-center transition-colors"
+                            >
+                              <RefreshCw className="h-3 w-3" />
                             </button>
                           </Tooltip>
                           <Tooltip content="重命名">

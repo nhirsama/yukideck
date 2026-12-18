@@ -5,6 +5,7 @@ import {
   ChevronRight,
   ExternalLink,
   Link2,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Scan,
@@ -31,26 +32,32 @@ function clampScale(s: number): number {
 
 export interface StorageLightboxProps {
   image: FileEntry;
+  previewUrl: string;
   dims?: [number, number];
   index: number;
   total: number;
   copiedUrl: string | null;
+  disableShortcuts?: boolean;
   onClose: () => void;
   onPrev: () => void;
   onNext: () => void;
   onCopyLink: (url: string) => void;
+  onReplaceFile: (file: FileEntry) => void;
 }
 
 export function StorageLightbox({
   image,
+  previewUrl,
   dims,
   index,
   total,
   copiedUrl,
+  disableShortcuts = false,
   onClose,
   onPrev,
   onNext,
   onCopyLink,
+  onReplaceFile,
 }: StorageLightboxProps) {
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
@@ -128,6 +135,7 @@ export function StorageLightbox({
 
   // Keyboard shortcuts
   useEffect(() => {
+    if (disableShortcuts) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -155,7 +163,19 @@ export function StorageLightbox({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [index, total, onClose, onPrev, onNext, zoomIn, zoomOut, resetView, rotateLeft, rotateRight]);
+  }, [
+    disableShortcuts,
+    index,
+    total,
+    onClose,
+    onPrev,
+    onNext,
+    zoomIn,
+    zoomOut,
+    resetView,
+    rotateLeft,
+    rotateRight,
+  ]);
 
   const handlePointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0 || scale <= 1) return;
@@ -274,7 +294,7 @@ export function StorageLightbox({
         }`}
       >
         <img
-          src={image.url}
+          src={previewUrl}
           alt={image.name}
           draggable={false}
           style={{
@@ -397,6 +417,16 @@ export function StorageLightbox({
               </>
             )}
           </button>
+          <Tooltip content="替换内容">
+            <button
+              type="button"
+              onClick={() => onReplaceFile(image)}
+              aria-label="替换内容"
+              className="yd-btn-icon p-1.5"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </Tooltip>
           <Tooltip content="新标签页打开原图">
             <a
               href={image.url}

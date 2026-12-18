@@ -54,6 +54,8 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 
 	r.With(writeMW).Post("/presign", httpx.Handle(h.logger, h.presignDirect))
 	r.With(writeMW).Post("/upload", httpx.Handle(h.logger, h.proxyUpload))
+	r.With(writeMW).Post("/replace/presign", httpx.Handle(h.logger, h.presignReplace))
+	r.With(writeMW).Post("/replace", httpx.Handle(h.logger, h.proxyReplace))
 
 	r.With(writeMW).Post("/rename", httpx.Handle(h.logger, h.renameEntry))
 	r.With(writeMW).Post("/move", httpx.Handle(h.logger, h.moveEntries))
@@ -265,6 +267,92 @@ func (h *Handler) proxyUpload(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpx.JSON(w, http.StatusCreated, map[string]any{"ok": true, "file": entry})
+	return nil
+}
+
+func (h *Handler) presignReplace(w http.ResponseWriter, r *http.Request) error {
+	uid, ok := auth.UserID(r.Context())
+	if !ok {
+		return httpx.Unauthorized("未登录")
+	}
+	var in ReplacePresignInput
+	if err := httpx.DecodeJSON(w, r, h.jsonMaxBodyByte, &in); err != nil {
+		return err
+	}
+	res, err := h.svc.PresignDirectReplace(r.Context(), uid, in)
+	if err != nil {
+		return err
+	}
+	httpx.JSON(w, http.StatusOK, res)
+	return nil
+}
+
+func (h *Handler) proxyReplace(w http.ResponseWriter, r *http.Request) error {
+	uid, ok := auth.UserID(r.Context())
+	if !ok {
+		return httpx.Unauthorized("未登录")
+	}
+
+	select {
+	case h.proxySem <- struct{}{}:
+		defer func() { <-h.proxySem }()
+	default:
+		return httpx.TooManyRequests("当前服务器中转上传并发已达上限，请稍后重试")
+	}
+
+	maxBytes := h.svc.ProxyMaxBytes()
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(60 * time.Second))
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(512<<10))
+
+	parseErr := r.ParseMultipartForm(8 << 20)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	if parseErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(parseErr, &maxErr) {
+			return httpx.PayloadTooLarge(fmt.Sprintf("中转上传超出服务器安全上限 (%d MB)", h.svc.proxyMaxMB))
+		}
+		return httpx.BadRequest("解析上传表单失败: " + parseErr.Error())
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return httpx.BadRequest("未找到上传的文件字段 (file)")
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return httpx.PayloadTooLarge(fmt.Sprintf("中转上传超出服务器安全上限 (%d MB)", h.svc.proxyMaxMB))
+		}
+		return httpx.BadRequest("读取上传文件失败")
+	}
+	if int64(len(data)) > maxBytes {
+		return httpx.PayloadTooLarge(fmt.Sprintf("中转上传超出服务器安全上限 (%d MB)", h.svc.proxyMaxMB))
+	}
+
+	targetKey := r.FormValue("key")
+	alreadyStripped := strings.EqualFold(r.Header.Get("X-Metadata-Stripped"), "true") ||
+		strings.EqualFold(r.FormValue("stripped"), "true")
+
+	entry, err := h.svc.ProxyReplace(
+		r.Context(),
+		uid,
+		targetKey,
+		data,
+		header.Filename,
+		header.Header.Get("Content-Type"),
+		alreadyStripped,
+	)
+	if err != nil {
+		return err
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "file": entry})
 	return nil
 }
 

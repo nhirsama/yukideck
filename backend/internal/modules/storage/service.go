@@ -599,6 +599,162 @@ func (s *Service) ProxyUpload(
 	}, nil
 }
 
+// PresignDirectReplace generates a 5-minute S3 Presigned PUT URL to overwrite an existing file in place
+// while keeping its key (and direct public URL) unchanged. Only same-format replacements are allowed.
+func (s *Service) PresignDirectReplace(ctx context.Context, userID int64, in ReplacePresignInput) (*PresignResult, error) {
+	if strings.HasSuffix(strings.TrimSpace(in.Key), "/") {
+		return nil, httpx.BadRequest("仅支持替换文件，不支持替换目录")
+	}
+	key, err := NormalizeObjectKey(in.Key)
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+
+	b, cfg, err := s.userBucket(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	existing, err := b.Head(ctx, key)
+	if err != nil {
+		return nil, httpx.BadRequest("检查目标文件失败: " + err.Error())
+	}
+	if existing == nil {
+		return nil, httpx.NotFound("目标文件不存在")
+	}
+
+	if err := ValidateSameFormat(key, existing.ContentType, in.FileName, in.ContentType); err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+
+	ct := ResolveContentType(in.ContentType, key)
+	meta := map[string]string{}
+	if strings.TrimSpace(in.SHA256) != "" {
+		meta["sha256"] = strings.TrimSpace(in.SHA256)
+	}
+	if in.Stripped {
+		meta["stripped"] = "true"
+	}
+
+	presigned, err := b.PresignPut(ctx, key, ct, meta, 5*time.Minute)
+	if err != nil {
+		return nil, httpx.Internal("签发替换直传 URL 失败", err)
+	}
+
+	dirPrefix, fileName := splitObjectKey(key)
+	return &PresignResult{
+		PresignedPut: *presigned,
+		File: FileEntry{
+			Key:              key,
+			Name:             fileName,
+			Prefix:           dirPrefix,
+			Uploaded:         time.Now().UTC().Format(time.RFC3339),
+			ContentType:      ct,
+			URL:              BuildPublicURL(cfg.PublicBaseURL, key),
+			IsImage:          IsImageFile(ct, fileName),
+			MetadataStripped: in.Stripped,
+		},
+	}, nil
+}
+
+// ProxyReplace overwrites an existing file in place through the server (subject to ProxyMaxBytes).
+// Only same-format replacements are allowed and stale dimension caches are updated immediately.
+func (s *Service) ProxyReplace(
+	ctx context.Context,
+	userID int64,
+	targetKey string,
+	data []byte,
+	originalName string,
+	contentType string,
+	alreadyStripped bool,
+) (*FileEntry, error) {
+	if int64(len(data)) > s.ProxyMaxBytes() {
+		return nil, httpx.PayloadTooLarge(fmt.Sprintf("中转上传文件超过服务器安全上限 (%d MB)", s.proxyMaxMB))
+	}
+	if len(data) == 0 {
+		return nil, httpx.BadRequest("上传文件内容为空")
+	}
+	if strings.HasSuffix(strings.TrimSpace(targetKey), "/") {
+		return nil, httpx.BadRequest("仅支持替换文件，不支持替换目录")
+	}
+	key, err := NormalizeObjectKey(targetKey)
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+
+	b, cfg, err := s.userBucket(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	existing, err := b.Head(ctx, key)
+	if err != nil {
+		return nil, httpx.BadRequest("检查目标文件失败: " + err.Error())
+	}
+	if existing == nil {
+		return nil, httpx.NotFound("目标文件不存在")
+	}
+
+	if err := ValidateSameFormat(key, existing.ContentType, originalName, contentType); err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+
+	cleanData := data
+	stripped := alreadyStripped
+	if !alreadyStripped {
+		res := StripImageMetadata(data)
+		cleanData = res.Data
+		stripped = res.Stripped
+	}
+
+	sum := sha256.Sum256(cleanData)
+	fullHash := hex.EncodeToString(sum[:])
+	ct := ResolveContentType(contentType, key)
+
+	meta := map[string]string{
+		"sha256":   fullHash,
+		"stripped": fmt.Sprintf("%t", stripped),
+	}
+	if err := b.Put(ctx, key, cleanData, ct, meta); err != nil {
+		return nil, httpx.BadRequest("替换对象存储文件失败: " + err.Error())
+	}
+
+	var width, height int
+	if w, h, ok := ExtractImageDimensions(cleanData); ok {
+		width, height = w, h
+		_ = s.store.UpsertObjectDims(ctx, userID, []ObjectDimRecord{{
+			Key:      key,
+			ByteSize: int64(len(cleanData)),
+			Width:    w,
+			Height:   h,
+		}})
+	} else {
+		_ = s.store.DeleteObjectDimsByKeys(ctx, userID, []string{key})
+	}
+
+	dirPrefix, fileName := splitObjectKey(key)
+	return &FileEntry{
+		Key:              key,
+		Name:             fileName,
+		Prefix:           dirPrefix,
+		Size:             int64(len(cleanData)),
+		Uploaded:         time.Now().UTC().Format(time.RFC3339),
+		ContentType:      ct,
+		URL:              BuildPublicURL(cfg.PublicBaseURL, key),
+		IsImage:          IsImageFile(ct, fileName),
+		MetadataStripped: stripped,
+		Width:            width,
+		Height:           height,
+	}, nil
+}
+
+func splitObjectKey(key string) (prefix, name string) {
+	if idx := strings.LastIndex(key, "/"); idx >= 0 {
+		return key[:idx+1], key[idx+1:]
+	}
+	return "", key
+}
+
 func (s *Service) RenameEntry(ctx context.Context, userID int64, entryType, oldPath, newPath string) (string, string, int, string, error) {
 	b, cfg, err := s.userBucket(ctx, userID)
 	if err != nil {
