@@ -233,6 +233,8 @@ var builtinAliasRules = []builtinAliasRule{
 	{pattern: "gemini-4.0-carbon*", canonical: "gemini-4-carbon"},
 	{pattern: "gemini-4.0-argon*", canonical: "gemini-4-argon"},
 	{pattern: "gemini-4.0-hydrogen*", canonical: "gemini-4-hydrogen"},
+	{pattern: "gemini-4.0-helium*", canonical: "gemini-helium"},
+	{pattern: "gemini-4-helium*", canonical: "gemini-helium"},
 
 	// DeepSeek V4.1 provider spelling aliases (e.g. Fireworks `deepseek-v4p1-flash-1214`)
 	{pattern: "deepseek-v4p1-flash-1214*", canonical: "deepseek-v4.1-flash-1214"},

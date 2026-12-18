@@ -501,6 +501,7 @@ var builtinBillingCatalog = []BillingModelPricing{
 	},
 	baseOnly("gemini-4-hydrogen", true, RateCard{InputPerM: 1.5, OutputPerM: 7.5, CacheReadPerM: 0.075}),
 	baseOnly("gemini-4-neon", true, RateCard{InputPerM: 3, OutputPerM: 15, CacheReadPerM: 0.15}),
+	baseOnly("gemini-helium", true, RateCard{InputPerM: 1.5, OutputPerM: 7.5, CacheReadPerM: 0.075}),
 	baseOnly("gemini-exp", true, RateCard{InputPerM: 0.3, OutputPerM: 2.5, CacheReadPerM: 0.03}),
 	{
 		BillingModel: "gemini-flash",

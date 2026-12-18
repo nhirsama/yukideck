@@ -529,6 +529,9 @@ func TestNormalizeModelAndPricing(t *testing.T) {
 		{"gemini-4-carbon", 4.00, 20.00},
 		{"gemini-4-argon", 4.00, 20.00},
 		{"gemini-4-hydrogen", 1.50, 7.50},
+		{"gemini-helium", 1.50, 7.50},
+		{"google-antigravity/gemini-helium-high", 1.50, 7.50},
+		{"gemini-4-helium", 1.50, 7.50},
 		{"gemini-3.8-flash", 0.75, 3.75},
 		{"gemini-3-pro-preview", 2.00, 12.00},
 		{"deepseek/deepseek-v4-pro", 0.66, 1.98},
@@ -1502,6 +1505,15 @@ func TestImportedOfficialCatalogHistoryAndMultipliers(t *testing.T) {
 	})
 	if math.Abs(cCarbonNov-12.00) > 1e-6 || math.Abs(cCarbonDec-24.00) > 1e-6 || math.Abs(cFlash38Dec-4.50) > 1e-6 || math.Abs(cFlash38Jan27-9.00) > 1e-6 {
 		t.Fatalf("gemini versioned costs=(carbonNov=%.2f, carbonDec=%.2f, f38Dec=%.2f, f38Jan27=%.2f), want (12, 24, 4.5, 9)", cCarbonNov, cCarbonDec, cFlash38Dec, cFlash38Jan27)
+	}
+
+	// 11. Gemini Helium ($1.50/$7.50, cache read $0.075)
+	cHelium, _ := book.ComputeSliceCost(HourlySessionRecord{
+		Model: "google-antigravity/gemini-helium-high", HourBucket: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000,
+	})
+	if math.Abs(cHelium-9.075) > 1e-6 {
+		t.Fatalf("gemini-helium cost=%.4f, want 9.075", cHelium)
 	}
 }
 
