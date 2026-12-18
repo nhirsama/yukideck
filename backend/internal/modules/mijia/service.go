@@ -36,6 +36,7 @@ const (
 	forceSyncDebounce         = 15 * time.Second
 	cloudRateLimitBaseBackoff = 5 * time.Minute
 	cloudRateLimitMaxBackoff  = 1 * time.Hour
+	cloudSyncPaceDelay        = 250 * time.Millisecond
 )
 
 type qrLoginSession struct {
@@ -977,10 +978,22 @@ func (s *Service) syncCloudEventsLocked(ctx context.Context, acc *AccountRecord,
 	startUnix := now.Add(-lookback).Unix()
 	endUnix := now.Unix()
 	totalAdded := 0
+	calledCloud := false
+	var firstErr error
+	var rateLimitErr error
 
 	for _, d := range devices {
 		eventSpecs := detectCloudEventSpecs(d)
 		for _, es := range eventSpecs {
+			if calledCloud {
+				sleepWithCtx(ctx, cloudSyncPaceDelay)
+				if ctx.Err() != nil {
+					firstErr = ctx.Err()
+					goto finalize
+				}
+			}
+			calledCloud = true
+
 			var pts []CloudDataPoint
 			if err := s.withAuth(ctx, acc, func(creds StoredCredentials) error {
 				var gErr error
@@ -988,7 +1001,18 @@ func (s *Service) syncCloudEventsLocked(ctx context.Context, acc *AccountRecord,
 				return gErr
 			}); err != nil {
 				if errors.Is(err, ErrSessionExpired) {
+					if totalAdded > 0 {
+						_ = s.store.RollupSamplesToHourly(ctx, acc.UserID, now.Truncate(time.Hour))
+					}
 					return totalAdded, err
+				}
+				if errors.Is(err, ErrRateLimited) {
+					rateLimitErr = err
+					goto finalize
+				}
+				s.logger.Warn("mijia cloud event fetch failed", "user_id", acc.UserID, "did", d.DID, "prop", es.propKey, "err", err)
+				if firstErr == nil {
+					firstErr = err
 				}
 				continue
 			}
@@ -1002,12 +1026,16 @@ func (s *Service) syncCloudEventsLocked(ctx context.Context, acc *AccountRecord,
 		}
 	}
 
+finalize:
 	// Materialize completed past hours into hourly rollups immediately so hourly charts stay fresh.
 	currentHour := now.Truncate(time.Hour)
 	if totalAdded > 0 {
 		_ = s.store.RollupSamplesToHourly(ctx, acc.UserID, currentHour)
 	}
-	return totalAdded, nil
+	if rateLimitErr != nil {
+		return totalAdded, rateLimitErr
+	}
+	return totalAdded, firstErr
 }
 
 func (s *Service) syncRecentStatisticsLocked(ctx context.Context, acc *AccountRecord, userTZ string) (int, error) {
@@ -1017,6 +1045,8 @@ func (s *Service) syncRecentStatisticsLocked(ctx context.Context, acc *AccountRe
 	}
 	now := s.now().UTC()
 	total := 0
+	calledCloud := false
+	var firstErr error
 	for _, d := range devices {
 		specs := detectCloudStatSpecs(d)
 		for _, sp := range specs {
@@ -1029,14 +1059,26 @@ func (s *Service) syncRecentStatisticsLocked(ctx context.Context, acc *AccountRe
 				{"stat_day_v3", sp.dayGranularity, 14},
 				{"stat_month_v3", "month", 95},
 			} {
+				if calledCloud {
+					sleepWithCtx(ctx, cloudSyncPaceDelay)
+					if ctx.Err() != nil {
+						return total, ctx.Err()
+					}
+				}
+				calledCloud = true
+
 				var pts []CloudStatPoint
 				if err := s.withAuth(ctx, acc, func(creds StoredCredentials) error {
 					var gErr error
 					pts, gErr = s.client.GetUserStatistics(ctx, acc.Country, creds, d.DID, win.dataType, sp.propKey, now.AddDate(0, 0, -win.days).Unix(), now.Unix(), 300)
 					return gErr
 				}); err != nil {
-					if errors.Is(err, ErrSessionExpired) {
+					if errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrRateLimited) {
 						return total, err
+					}
+					s.logger.Warn("mijia cloud statistics fetch failed", "user_id", acc.UserID, "did", d.DID, "data_type", win.dataType, "prop", sp.propKey, "err", err)
+					if firstErr == nil {
+						firstErr = err
 					}
 					continue
 				}
@@ -1051,7 +1093,7 @@ func (s *Service) syncRecentStatisticsLocked(ctx context.Context, acc *AccountRe
 		}
 	}
 	_ = userTZ
-	return total, nil
+	return total, firstErr
 }
 
 // --- Background Scheduled Jobs ---
@@ -1157,13 +1199,59 @@ func (s *Service) RunDailySyncAndArchiveJob(ctx context.Context) error {
 		freshAcc, _ := s.store.GetAccount(ctx, acc.UserID)
 		if freshAcc != nil && freshAcc.CredentialsEnc != "" && freshAcc.Status != "auth_error" && freshAcc.Status != "disconnected" {
 			now := s.now().UTC()
-			if _, dErr := s.syncDeviceCatalogLocked(ctx, freshAcc); dErr == nil {
-				freshAcc.LastDeviceSyncAt = &now
+			if rem, limited := s.rateLimitRemaining(acc.UserID); limited {
+				s.logger.Info("mijia daily cloud sync skipped during rate-limit backoff", "user_id", acc.UserID, "retry_in", rem.Round(time.Second))
+			} else {
+				rateLimited := false
+				var syncErr error
+
+				if _, dErr := s.syncDeviceCatalogLocked(ctx, freshAcc); dErr != nil {
+					if errors.Is(dErr, ErrRateLimited) {
+						retryIn := s.recordRateLimit(acc.UserID, dErr)
+						rateLimited = true
+						syncErr = errors.New(s.formatCloudRateLimitError(retryIn))
+						s.logger.Warn("mijia daily device sync rate limited; backing off", "user_id", acc.UserID, "retry_in", retryIn.Round(time.Second), "err", dErr)
+					} else if !errors.Is(dErr, ErrSessionExpired) {
+						syncErr = dErr
+						s.logger.Warn("mijia daily device sync failed", "user_id", acc.UserID, "err", dErr)
+					}
+				} else {
+					freshAcc.LastDeviceSyncAt = &now
+				}
+
+				if !rateLimited && freshAcc.Status != "auth_error" {
+					if _, stErr := s.syncRecentStatisticsLocked(ctx, freshAcc, acc.Timezone); stErr != nil {
+						if errors.Is(stErr, ErrRateLimited) {
+							retryIn := s.recordRateLimit(acc.UserID, stErr)
+							msg := s.formatCloudRateLimitError(retryIn)
+							if syncErr == nil {
+								syncErr = errors.New(msg)
+							}
+							s.logger.Warn("mijia daily statistics sync rate limited; backing off", "user_id", acc.UserID, "retry_in", retryIn.Round(time.Second), "err", stErr)
+						} else if !errors.Is(stErr, ErrSessionExpired) {
+							if syncErr == nil {
+								syncErr = stErr
+							}
+							s.logger.Warn("mijia daily statistics sync failed", "user_id", acc.UserID, "err", stErr)
+						}
+					} else {
+						freshAcc.LastStatSyncAt = &now
+					}
+				}
+
+				if freshAcc.Status != "auth_error" {
+					if syncErr != nil {
+						freshAcc.Status = "error"
+						freshAcc.LastError = syncErr.Error()
+					} else {
+						s.clearRateLimit(acc.UserID)
+						freshAcc.Status = "active"
+						freshAcc.LastError = ""
+					}
+				}
 			}
-			if _, stErr := s.syncRecentStatisticsLocked(ctx, freshAcc, acc.Timezone); stErr == nil {
-				freshAcc.LastStatSyncAt = &now
-			}
-			// Archive all completed hours and prune raw samples older than retention days.
+
+			// Always run local DB archiving/pruning regardless of cloud rate limits.
 			if rErr := s.store.RollupSamplesToHourly(ctx, acc.UserID, now.Truncate(time.Hour)); rErr == nil {
 				days := freshAcc.RawRetentionDays
 				if days < 7 {
@@ -1171,6 +1259,8 @@ func (s *Service) RunDailySyncAndArchiveJob(ctx context.Context) error {
 				}
 				pruneBefore := now.AddDate(0, 0, -days).Truncate(time.Hour)
 				_, _ = s.store.PruneOldSamples(ctx, acc.UserID, pruneBefore)
+			} else {
+				s.logger.Warn("mijia daily hourly rollup failed", "user_id", acc.UserID, "err", rErr)
 			}
 			_, _ = s.store.UpsertAccount(ctx, *freshAcc)
 		}

@@ -210,6 +210,17 @@ func (s *Service) runHistoryImport(userID int64) {
 						fail("小米会话已过期，请重新扫码登录")
 						return
 					}
+					if errors.Is(err, ErrRateLimited) {
+						retryIn := s.recordRateLimit(userID, err)
+						msg := s.formatCloudRateLimitError(retryIn)
+						acc.Status = "error"
+						acc.LastError = msg
+						_, _ = s.store.UpsertAccount(ctx, *acc)
+						s.logger.Warn("mijia history import statistics rate limited; backing off", "user_id", userID, "did", d.DID, "data_type", pass.dataType, "retry_in", retryIn.Round(time.Second), "err", err)
+						fail(msg)
+						return
+					}
+					s.logger.Warn("mijia history import statistics page failed", "user_id", userID, "did", d.DID, "data_type", pass.dataType, "err", err)
 					break
 				}
 				totalPages++
@@ -281,6 +292,17 @@ func (s *Service) runHistoryImport(userID int64) {
 					fail("小米会话已过期，请重新扫码登录")
 					return
 				}
+				if errors.Is(err, ErrRateLimited) {
+					retryIn := s.recordRateLimit(userID, err)
+					msg := s.formatCloudRateLimitError(retryIn)
+					acc.Status = "error"
+					acc.LastError = msg
+					_, _ = s.store.UpsertAccount(ctx, *acc)
+					s.logger.Warn("mijia history import events rate limited; backing off", "user_id", userID, "did", d.DID, "prop", es.propKey, "retry_in", retryIn.Round(time.Second), "err", err)
+					fail(msg)
+					return
+				}
+				s.logger.Warn("mijia history import event page failed", "user_id", userID, "did", d.DID, "prop", es.propKey, "err", err)
 				break
 			}
 			totalPages++
@@ -352,6 +374,7 @@ func (s *Service) runHistoryImport(userID int64) {
 	acc.LastStatSyncAt = &now
 	acc.LastEventSyncAt = &now
 	acc.LastDeviceSyncAt = &now
+	s.clearRateLimit(userID)
 	acc.Status = "active"
 	acc.LastError = ""
 	_, _ = s.store.UpsertAccount(ctx, *acc)

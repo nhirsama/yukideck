@@ -343,6 +343,10 @@ type fakeCloudClient struct {
 	failFirstToken  string
 	propsErr        error
 	propsCalls      atomic.Int32
+	eventsErr       error
+	eventsCalls     atomic.Int32
+	statsErr        error
+	statsCalls      atomic.Int32
 	homes           []CloudHome
 	devices         []CloudDevice
 	specs           map[string]*MIoTSpecDoc
@@ -438,11 +442,15 @@ func (f *fakeCloudClient) GetMIoTProps(_ context.Context, _ string, creds Stored
 }
 
 func (f *fakeCloudClient) GetUserDeviceData(_ context.Context, _ string, creds StoredCredentials, did, key string, _, _ int64, _ int) ([]CloudDataPoint, error) {
+	f.eventsCalls.Add(1)
 	if err := f.checkAuth(creds); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.eventsErr != nil {
+		return nil, f.eventsErr
+	}
 	k := did + "|" + key
 	pages := f.eventPages[k]
 	idx := f.eventPageCursor[k]
@@ -454,11 +462,15 @@ func (f *fakeCloudClient) GetUserDeviceData(_ context.Context, _ string, creds S
 }
 
 func (f *fakeCloudClient) GetUserStatistics(_ context.Context, _ string, creds StoredCredentials, did, dataType, key string, _, _ int64, _ int) ([]CloudStatPoint, error) {
+	f.statsCalls.Add(1)
 	if err := f.checkAuth(creds); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.statsErr != nil {
+		return nil, f.statsErr
+	}
 	k := did + "|" + dataType + "|" + key
 	pages := f.statsPages[k]
 	idx := f.statPageCursor[k]
@@ -921,5 +933,227 @@ func TestRunCollectJobRateLimitBackoffAndLogging(t *testing.T) {
 	acc, _ = store.GetAccount(ctx, 1)
 	if acc.Status != "active" || acc.LastError != "" {
 		t.Fatalf("expected active status and cleared error after recovery, got status=%q last_error=%q", acc.Status, acc.LastError)
+	}
+}
+
+func TestSyncRecentStatsAndEventsShortCircuitOn429(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	box, err := crypto.NewBox(bytes.Repeat([]byte{0x66}, 32))
+	if err != nil {
+		t.Fatalf("new box: %v", err)
+	}
+	cloud := &fakeCloudClient{
+		statsErr:  &CloudRateLimitError{RetryAfter: 10 * time.Minute},
+		eventsErr: &CloudRateLimitError{RetryAfter: 10 * time.Minute},
+	}
+	svc := NewService(store, box, cloud, &fakeNotifier{}, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+
+	enc, _ := crypto.EncryptJSON(box, crypto.UserScope(1, "mijia"), StoredCredentials{
+		UserID:       "12345",
+		ServiceToken: "tok",
+		Ssecurity:    base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+	})
+	acc, _ := store.UpsertAccount(ctx, AccountRecord{
+		UserID:         1,
+		Country:        "cn",
+		Status:         "active",
+		CredentialsEnc: enc,
+	})
+	// Two energy-capable devices -> multiple stat windows & event specs.
+	for _, did := range []string{"plug1", "plug2"} {
+		_ = store.UpsertDevice(ctx, DeviceRecord{
+			UserID:   1,
+			DID:      did,
+			Model:    "cuco.plug.v3",
+			SpecType: "urn:miot-spec-v2:device:outlet:0000A002:cuco-v3:1",
+			LatestProperties: []DevicePropertyValue{
+				{SIID: 11, PIID: 1, ServiceType: "urn:miot-spec-v2:service:power-consumption:0000780E:cuco-v3:1", PropType: "urn:miot-spec-v2:property:power-consumption:0000002F:cuco-v3:1"},
+			},
+		})
+	}
+
+	if _, err := svc.syncRecentStatisticsLocked(ctx, acc, "Asia/Shanghai"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited from syncRecentStatisticsLocked, got %v", err)
+	}
+	if got := cloud.statsCalls.Load(); got != 1 {
+		t.Fatalf("expected stats sync to short-circuit after 1 call on 429, got %d", got)
+	}
+
+	if _, err := svc.syncCloudEventsLocked(ctx, acc, time.Hour); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited from syncCloudEventsLocked, got %v", err)
+	}
+	if got := cloud.eventsCalls.Load(); got != 1 {
+		t.Fatalf("expected event sync to short-circuit after 1 call on 429, got %d", got)
+	}
+}
+
+func TestRunDailySyncAndArchiveJobRateLimitBackoff(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	box, err := crypto.NewBox(bytes.Repeat([]byte{0x67}, 32))
+	if err != nil {
+		t.Fatalf("new box: %v", err)
+	}
+	cloud := &fakeCloudClient{
+		statsErr: &CloudRateLimitError{RetryAfter: 15 * time.Minute},
+		homes:    []CloudHome{{ID: "1", UID: 1, Name: "home", DIDs: []string{"plug1"}}},
+		devices: []CloudDevice{
+			{DID: "plug1", Name: "Plug 1", Model: "cuco.plug.v3", SpecType: "spec:plug", IsOnline: true},
+		},
+		specs: map[string]*MIoTSpecDoc{
+			"spec:plug": {
+				Type: "spec:plug",
+				Properties: []MIoTSpecProperty{
+					{SIID: 11, PIID: 1, ServiceType: "urn:miot-spec-v2:service:power-consumption:0000780E:cuco-v3:1", PropType: "urn:miot-spec-v2:property:power-consumption:0000002F:cuco-v3:1", Format: "uint16", Access: []string{"read"}},
+				},
+			},
+		},
+		props: map[string]MIoTPropResult{
+			"plug1:11.1": {DID: "plug1", SIID: 11, PIID: 1, Code: 0, Value: float64(1)},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	svc := NewService(store, box, cloud, &fakeNotifier{}, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	cur := time.Date(2026, 12, 19, 3, 15, 0, 0, time.UTC)
+	svc.now = func() time.Time { return cur }
+
+	enc, _ := crypto.EncryptJSON(box, crypto.UserScope(1, "mijia"), StoredCredentials{
+		UserID:       "12345",
+		ServiceToken: "tok",
+		Ssecurity:    base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+	})
+	_, _ = store.UpsertAccount(ctx, AccountRecord{
+		UserID:         1,
+		Country:        "cn",
+		Status:         "active",
+		CredentialsEnc: enc,
+	})
+	_ = store.UpsertDevice(ctx, DeviceRecord{
+		UserID:   1,
+		DID:      "plug1",
+		Name:     "Plug 1",
+		Model:    "cuco.plug.v3",
+		SpecType: "spec:plug",
+		LatestProperties: []DevicePropertyValue{
+			{SIID: 11, PIID: 1, ServiceType: "urn:miot-spec-v2:service:power-consumption:0000780E:cuco-v3:1", PropType: "urn:miot-spec-v2:property:power-consumption:0000002F:cuco-v3:1"},
+		},
+	})
+	// Seed a raw sample from the previous hour to verify local rollup still runs during 429.
+	_ = store.UpsertMetricSamples(ctx, []SampleRecord{
+		{UserID: 1, DID: "plug1", MetricKey: MetricElectricPowerW, SampledAt: cur.Add(-2 * time.Hour), ValueNum: 120, Source: "poll"},
+	})
+
+	if err := svc.RunDailySyncAndArchiveJob(ctx); err != nil {
+		t.Fatalf("first daily sync: %v", err)
+	}
+	if got := cloud.statsCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 stats call before short-circuit, got %d", got)
+	}
+	if !strings.Contains(logBuf.String(), "daily statistics sync rate limited") {
+		t.Fatalf("expected rate-limit warning log, got: %s", logBuf.String())
+	}
+	acc, _ := store.GetAccount(ctx, 1)
+	if acc.Status != "error" || !strings.Contains(acc.LastError, "429") {
+		t.Fatalf("expected error status with 429 message, got status=%q last_error=%q", acc.Status, acc.LastError)
+	}
+	if acc.LastStatSyncAt != nil {
+		t.Fatalf("expected LastStatSyncAt to stay nil on 429, got %v", acc.LastStatSyncAt)
+	}
+	// Verify local archiving still happened even when cloud statistics hit 429.
+	rollups, _ := store.ListAllMetricRollups(ctx, 1, "plug1", MetricElectricPowerW, "hour")
+	if len(rollups) != 1 {
+		t.Fatalf("expected local hourly rollup to still run during 429, got %d rollups", len(rollups))
+	}
+
+	// Re-run inside 15m backoff window: cloud stats call must be skipped.
+	cur = cur.Add(5 * time.Minute)
+	if err := svc.RunDailySyncAndArchiveJob(ctx); err != nil {
+		t.Fatalf("second daily sync: %v", err)
+	}
+	if got := cloud.statsCalls.Load(); got != 1 {
+		t.Fatalf("expected cloud stats call to be skipped during backoff, got %d", got)
+	}
+
+	// Advance past backoff and clear cloud error: daily sync recovers cleanly.
+	cloud.mu.Lock()
+	cloud.statsErr = nil
+	cloud.mu.Unlock()
+	cur = cur.Add(12 * time.Minute)
+	if err := svc.RunDailySyncAndArchiveJob(ctx); err != nil {
+		t.Fatalf("third daily sync: %v", err)
+	}
+	if got := cloud.statsCalls.Load(); got <= 1 {
+		t.Fatalf("expected stats sync to resume after backoff, got %d calls", got)
+	}
+	acc, _ = store.GetAccount(ctx, 1)
+	if acc.Status != "active" || acc.LastError != "" || acc.LastStatSyncAt == nil {
+		t.Fatalf("expected recovered account state, got status=%q last_error=%q last_stat_sync_at=%v", acc.Status, acc.LastError, acc.LastStatSyncAt)
+	}
+}
+
+func TestHistoryImportFailsFastOn429(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	box, err := crypto.NewBox(bytes.Repeat([]byte{0x68}, 32))
+	if err != nil {
+		t.Fatalf("new box: %v", err)
+	}
+	cloud := &fakeCloudClient{
+		statsErr: &CloudRateLimitError{RetryAfter: 10 * time.Minute},
+		homes:    []CloudHome{{ID: "1", UID: 1, Name: "home", DIDs: []string{"plug1"}}},
+		devices: []CloudDevice{
+			{DID: "plug1", Name: "Plug 1", Model: "cuco.plug.v3", SpecType: "spec:plug", IsOnline: true},
+		},
+		specs: map[string]*MIoTSpecDoc{
+			"spec:plug": {
+				Type: "spec:plug",
+				Properties: []MIoTSpecProperty{
+					{SIID: 11, PIID: 1, ServiceType: "urn:miot-spec-v2:service:power-consumption:0000780E:cuco-v3:1", PropType: "urn:miot-spec-v2:property:power-consumption:0000002F:cuco-v3:1", Format: "uint16", Access: []string{"read"}},
+				},
+			},
+		},
+		props: map[string]MIoTPropResult{
+			"plug1:11.1": {DID: "plug1", SIID: 11, PIID: 1, Code: 0, Value: float64(1)},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	svc := NewService(store, box, cloud, &fakeNotifier{}, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	enc, _ := crypto.EncryptJSON(box, crypto.UserScope(1, "mijia"), StoredCredentials{
+		UserID:       "12345",
+		ServiceToken: "tok",
+		Ssecurity:    base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+	})
+	_, _ = store.UpsertAccount(ctx, AccountRecord{
+		UserID:         1,
+		Country:        "cn",
+		Status:         "active",
+		CredentialsEnc: enc,
+	})
+
+	if _, err := svc.StartHistoryImport(ctx, 1); err != nil {
+		t.Fatalf("start history import: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.GetHistoryImportStatus(1)
+		if !st.Running && st.Stage != "idle" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	st := svc.GetHistoryImportStatus(1)
+	if st.Stage != "failed" || !strings.Contains(st.Error, "429") {
+		t.Fatalf("expected history import to fail with 429, got stage=%q err=%q", st.Stage, st.Error)
+	}
+	if got := cloud.statsCalls.Load(); got != 1 {
+		t.Fatalf("expected history import to stop after 1 stats call on 429, got %d", got)
+	}
+	acc, _ := store.GetAccount(ctx, 1)
+	if acc.Status != "error" || !strings.Contains(acc.LastError, "429") {
+		t.Fatalf("expected account marked error with 429, got status=%q last_error=%q", acc.Status, acc.LastError)
 	}
 }
