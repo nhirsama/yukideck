@@ -31,9 +31,11 @@ const (
 	MetricConnectedDevices  = "connected_devices"
 	DefaultPollIntervalSec  = 120
 	DefaultRawRetentionDays = 30
-	cloudEventSyncInterval  = 15 * time.Minute
-	visitSyncCooldown       = 2 * time.Minute
-	forceSyncDebounce       = 15 * time.Second
+	cloudEventSyncInterval    = 15 * time.Minute
+	visitSyncCooldown         = 2 * time.Minute
+	forceSyncDebounce         = 15 * time.Second
+	cloudRateLimitBaseBackoff = 5 * time.Minute
+	cloudRateLimitMaxBackoff  = 1 * time.Hour
 )
 
 type qrLoginSession struct {
@@ -75,6 +77,10 @@ type Service struct {
 	iconBytesMu    sync.RWMutex
 	iconBytesCache map[string]cachedIconBytes
 
+	backoffMu       sync.Mutex
+	rateLimitUntil  map[int64]time.Time
+	rateLimitStreak map[int64]int
+
 	rateLimiter *httpx.SlidingWindowLimiter
 }
 
@@ -98,8 +104,10 @@ func NewService(store Store, box *crypto.Box, client CloudClient, notifier messe
 		qrByID:         make(map[string]*qrLoginSession),
 		qrActiveUser:   make(map[int64]string),
 		importStates:   make(map[int64]*HistoryImportStatus),
-		iconBytesCache: make(map[string]cachedIconBytes),
-		rateLimiter:    httpx.NewSlidingWindowLimiter(2048),
+		iconBytesCache:  make(map[string]cachedIconBytes),
+		rateLimitUntil:  make(map[int64]time.Time),
+		rateLimitStreak: make(map[int64]int),
+		rateLimiter:     httpx.NewSlidingWindowLimiter(2048),
 	}
 }
 
@@ -508,6 +516,58 @@ func (s *Service) markAuthExpired(ctx context.Context, acc *AccountRecord, cause
 
 // --- Device Sync, Polling & Event Sync ---
 
+func (s *Service) rateLimitRemaining(userID int64) (time.Duration, bool) {
+	s.backoffMu.Lock()
+	defer s.backoffMu.Unlock()
+	until, ok := s.rateLimitUntil[userID]
+	if !ok {
+		return 0, false
+	}
+	rem := until.Sub(s.now())
+	if rem <= 0 {
+		delete(s.rateLimitUntil, userID)
+		return 0, false
+	}
+	return rem, true
+}
+
+func (s *Service) recordRateLimit(userID int64, err error) time.Duration {
+	s.backoffMu.Lock()
+	defer s.backoffMu.Unlock()
+	streak := s.rateLimitStreak[userID] + 1
+	s.rateLimitStreak[userID] = streak
+
+	wait := cloudRateLimitBaseBackoff
+	for i := 1; i < streak && wait < cloudRateLimitMaxBackoff; i++ {
+		wait *= 2
+	}
+	if wait > cloudRateLimitMaxBackoff {
+		wait = cloudRateLimitMaxBackoff
+	}
+
+	var rlErr *CloudRateLimitError
+	if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 {
+		wait = rlErr.RetryAfter
+		if wait > cloudRateLimitMaxBackoff {
+			wait = cloudRateLimitMaxBackoff
+		}
+	}
+
+	s.rateLimitUntil[userID] = s.now().Add(wait)
+	return wait
+}
+
+func (s *Service) clearRateLimit(userID int64) {
+	s.backoffMu.Lock()
+	defer s.backoffMu.Unlock()
+	delete(s.rateLimitUntil, userID)
+	delete(s.rateLimitStreak, userID)
+}
+
+func (s *Service) formatCloudRateLimitError(retryIn time.Duration) string {
+	return fmt.Sprintf("米家云端限流 (HTTP 429)，将在约 %s 后自动重试", retryIn.Round(time.Second))
+}
+
 func (s *Service) SyncOnVisit(ctx context.Context, userID int64, userTZ string, force bool) (SyncResponse, error) {
 	acc, err := s.store.GetAccount(ctx, userID)
 	if err != nil {
@@ -526,6 +586,9 @@ func (s *Service) SyncOnVisit(ctx context.Context, userID int64, userTZ string, 
 			return SyncResponse{Skipped: true, Reason: "debounce", LastSyncAt: acc.LastPollAt}, nil
 		}
 	} else {
+		if _, limited := s.rateLimitRemaining(userID); limited {
+			return SyncResponse{Skipped: true, Reason: "rate_limited", LastSyncAt: acc.LastPollAt}, nil
+		}
 		if acc.LastPollAt != nil && now.Sub(*acc.LastPollAt) < visitSyncCooldown {
 			return SyncResponse{Skipped: true, Reason: "cooldown", LastSyncAt: acc.LastPollAt}, nil
 		}
@@ -552,7 +615,14 @@ func (s *Service) syncAccountFullLight(ctx context.Context, userID int64, userTZ
 				return SyncResponse{Skipped: true, Reason: "auth_error"}, nil
 			}
 			acc.Status = "error"
-			acc.LastError = err.Error()
+			if errors.Is(err, ErrRateLimited) {
+				retryIn := s.recordRateLimit(userID, err)
+				acc.LastError = s.formatCloudRateLimitError(retryIn)
+				s.logger.Warn("mijia device sync rate limited; backing off", "user_id", userID, "retry_in", retryIn.Round(time.Second), "err", err)
+			} else {
+				acc.LastError = err.Error()
+				s.logger.Warn("mijia device sync failed", "user_id", userID, "err", err)
+			}
 			_, _ = s.store.UpsertAccount(ctx, *acc)
 			return SyncResponse{}, badGateway("同步米家设备列表失败", err)
 		}
@@ -560,32 +630,65 @@ func (s *Service) syncAccountFullLight(ctx context.Context, userID int64, userTZ
 		acc.LastDeviceSyncAt = &now
 	}
 
+	var syncErr error
+	var rateLimited bool
+	setSyncErr := func(err error, op string) {
+		if errors.Is(err, ErrSessionExpired) {
+			return
+		}
+		if errors.Is(err, ErrRateLimited) {
+			retryIn := s.recordRateLimit(userID, err)
+			rateLimited = true
+			if syncErr == nil {
+				syncErr = errors.New(s.formatCloudRateLimitError(retryIn))
+			}
+			s.logger.Warn("mijia "+op+" rate limited; backing off", "user_id", userID, "retry_in", retryIn.Round(time.Second), "err", err)
+			return
+		}
+		if syncErr == nil {
+			syncErr = err
+		}
+		s.logger.Warn("mijia "+op+" warning", "user_id", userID, "err", err)
+	}
+
 	samplesAdded, err := s.pollAccountMetricsLocked(ctx, acc)
-	if err != nil && !errors.Is(err, ErrSessionExpired) {
-		s.logger.Warn("mijia poll metrics warning", "user_id", userID, "err", err)
+	if err != nil {
+		setSyncErr(err, "poll metrics")
 	}
-	eventSamples, err := s.syncCloudEventsLocked(ctx, acc, 2*time.Hour)
-	if err != nil && !errors.Is(err, ErrSessionExpired) {
-		s.logger.Warn("mijia cloud event sync warning", "user_id", userID, "err", err)
+
+	var eventSamples int
+	if !rateLimited && acc.Status != "auth_error" {
+		eventSamples, err = s.syncCloudEventsLocked(ctx, acc, 2*time.Hour)
+		if err != nil {
+			setSyncErr(err, "cloud event sync")
+		} else {
+			acc.LastEventSyncAt = &now
+		}
 	}
-	if acc.LastStatSyncAt == nil || now.Sub(*acc.LastStatSyncAt) >= 6*time.Hour {
-		if _, sErr := s.syncRecentStatisticsLocked(ctx, acc, userTZ); sErr != nil && !errors.Is(sErr, ErrSessionExpired) {
-			s.logger.Warn("mijia recent statistics sync warning", "user_id", userID, "err", sErr)
-		} else if sErr == nil {
+
+	if !rateLimited && acc.Status != "auth_error" && (acc.LastStatSyncAt == nil || now.Sub(*acc.LastStatSyncAt) >= 6*time.Hour) {
+		if _, sErr := s.syncRecentStatisticsLocked(ctx, acc, userTZ); sErr != nil {
+			setSyncErr(sErr, "recent statistics sync")
+		} else {
 			acc.LastStatSyncAt = &now
 		}
 	}
 
 	acc.LastPollAt = &now
-	acc.LastEventSyncAt = &now
 	if acc.Status != "auth_error" {
-		acc.Status = "active"
-		acc.LastError = ""
+		if syncErr != nil {
+			acc.Status = "error"
+			acc.LastError = syncErr.Error()
+		} else {
+			s.clearRateLimit(userID)
+			acc.Status = "active"
+			acc.LastError = ""
+		}
 	}
 	_, _ = s.store.UpsertAccount(ctx, *acc)
 
 	return SyncResponse{
-		Synced:        true,
+		Synced:        syncErr == nil,
 		DevicesSynced: devicesSynced,
 		SamplesAdded:  samplesAdded + eventSamples,
 		LastSyncAt:    &now,
@@ -963,6 +1066,9 @@ func (s *Service) RunCollectJob(ctx context.Context) error {
 	now := s.now()
 	for i := range accounts {
 		acc := accounts[i]
+		if _, limited := s.rateLimitRemaining(acc.UserID); limited {
+			continue
+		}
 		interval := time.Duration(acc.PollIntervalSeconds) * time.Second
 		if interval < 60*time.Second {
 			interval = DefaultPollIntervalSec * time.Second
@@ -981,13 +1087,22 @@ func (s *Service) RunCollectJob(ctx context.Context) error {
 		freshAcc, _ := s.store.GetAccount(ctx, acc.UserID)
 		if freshAcc != nil && freshAcc.CredentialsEnc != "" && freshAcc.Status != "auth_error" && freshAcc.Status != "disconnected" {
 			dirty := false
+			rateLimited := false
 			if pollDue {
 				if _, pErr := s.pollAccountMetricsLocked(ctx, freshAcc); pErr != nil {
-					if !errors.Is(pErr, ErrSessionExpired) {
+					if errors.Is(pErr, ErrRateLimited) {
+						retryIn := s.recordRateLimit(acc.UserID, pErr)
+						freshAcc.Status = "error"
+						freshAcc.LastError = s.formatCloudRateLimitError(retryIn)
+						rateLimited = true
+						s.logger.Warn("mijia poll metrics rate limited; backing off", "user_id", acc.UserID, "retry_in", retryIn.Round(time.Second), "err", pErr)
+					} else if !errors.Is(pErr, ErrSessionExpired) {
 						freshAcc.Status = "error"
 						freshAcc.LastError = pErr.Error()
+						s.logger.Warn("mijia poll metrics failed", "user_id", acc.UserID, "err", pErr)
 					}
 				} else {
+					s.clearRateLimit(acc.UserID)
 					freshAcc.Status = "active"
 					freshAcc.LastError = ""
 				}
@@ -995,7 +1110,7 @@ func (s *Service) RunCollectJob(ctx context.Context) error {
 				freshAcc.LastPollAt = &t
 				dirty = true
 			}
-			if eventDue && freshAcc.Status != "auth_error" {
+			if eventDue && !rateLimited && freshAcc.Status != "auth_error" {
 				lookback := 45 * time.Minute
 				if freshAcc.LastEventSyncAt != nil {
 					d := s.now().Sub(*freshAcc.LastEventSyncAt) + 15*time.Minute
@@ -1004,7 +1119,13 @@ func (s *Service) RunCollectJob(ctx context.Context) error {
 					}
 				}
 				if _, eErr := s.syncCloudEventsLocked(ctx, freshAcc, lookback); eErr != nil {
-					if !errors.Is(eErr, ErrSessionExpired) {
+					if errors.Is(eErr, ErrRateLimited) {
+						retryIn := s.recordRateLimit(acc.UserID, eErr)
+						freshAcc.Status = "error"
+						freshAcc.LastError = s.formatCloudRateLimitError(retryIn)
+						dirty = true
+						s.logger.Warn("mijia cloud events sync rate limited; backing off", "user_id", acc.UserID, "retry_in", retryIn.Round(time.Second), "err", eErr)
+					} else if !errors.Is(eErr, ErrSessionExpired) {
 						s.logger.Warn("mijia cloud events sync failed", "user_id", acc.UserID, "err", eErr)
 					}
 				} else {

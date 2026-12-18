@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -337,6 +341,8 @@ type fakeCloudClient struct {
 	renewErr        error
 	renewCalls      atomic.Int32
 	failFirstToken  string
+	propsErr        error
+	propsCalls      atomic.Int32
 	homes           []CloudHome
 	devices         []CloudDevice
 	specs           map[string]*MIoTSpecDoc
@@ -411,8 +417,15 @@ func (f *fakeCloudClient) GetConsumables(_ context.Context, _ string, creds Stor
 }
 
 func (f *fakeCloudClient) GetMIoTProps(_ context.Context, _ string, creds StoredCredentials, reqs []MIoTPropRequest) ([]MIoTPropResult, error) {
+	f.propsCalls.Add(1)
 	if err := f.checkAuth(creds); err != nil {
 		return nil, err
+	}
+	f.mu.Lock()
+	pErr := f.propsErr
+	f.mu.Unlock()
+	if pErr != nil {
+		return nil, pErr
 	}
 	var out []MIoTPropResult
 	for _, r := range reqs {
@@ -769,5 +782,144 @@ func TestDownsampleRawPointsPreservesZeroAndGaps(t *testing.T) {
 	}
 	if !sawZero || !sawWake {
 		t.Fatalf("expected 0 W transition and post-gap wake point to be preserved (sawZero=%v, sawWake=%v)", sawZero, sawWake)
+	}
+}
+
+func TestOverviewAndConsumableOmitNilFloatFields(t *testing.T) {
+	rawOverview, err := json.Marshal(OverviewResponse{})
+	if err != nil {
+		t.Fatalf("marshal overview: %v", err)
+	}
+	var ovMap map[string]any
+	if err := json.Unmarshal(rawOverview, &ovMap); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+	for _, key := range []string{
+		"current_power_w",
+		"peak_power_today_w",
+		"today_energy_kwh",
+		"yesterday_energy_kwh",
+		"month_energy_kwh",
+		"total_energy_kwh",
+		"plug_temperature_c",
+		"earliest_data_at",
+	} {
+		if _, exists := ovMap[key]; exists {
+			t.Fatalf("expected %q to be omitted when nil, got JSON: %s", key, rawOverview)
+		}
+	}
+
+	rawConsumable, err := json.Marshal(ConsumableItem{DID: "d1"})
+	if err != nil {
+		t.Fatalf("marshal consumable: %v", err)
+	}
+	var cMap map[string]any
+	if err := json.Unmarshal(rawConsumable, &cMap); err != nil {
+		t.Fatalf("unmarshal consumable: %v", err)
+	}
+	if _, exists := cMap["remaining_pct"]; exists {
+		t.Fatalf("expected remaining_pct to be omitted when nil, got JSON: %s", rawConsumable)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	if got := parseRetryAfter("120", now); got != 120*time.Second {
+		t.Fatalf("expected 120s, got %s", got)
+	}
+	httpDate := now.Add(90 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(httpDate, now); got != 90*time.Second {
+		t.Fatalf("expected 90s from HTTP-date, got %s", got)
+	}
+	if got := parseRetryAfter("invalid", now); got != 0 {
+		t.Fatalf("expected 0 for invalid header, got %s", got)
+	}
+}
+
+func TestRunCollectJobRateLimitBackoffAndLogging(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	box, err := crypto.NewBox(bytes.Repeat([]byte{0x55}, 32))
+	if err != nil {
+		t.Fatalf("new box: %v", err)
+	}
+	cloud := &fakeCloudClient{
+		propsErr: &CloudRateLimitError{RetryAfter: 10 * time.Minute},
+		props: map[string]MIoTPropResult{
+			"plug1:3.1": {DID: "plug1", SIID: 3, PIID: 1, Code: 0, Value: 42.5},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	svc := NewService(store, box, cloud, &fakeNotifier{}, logger)
+
+	cur := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return cur }
+
+	enc, err := crypto.EncryptJSON(box, crypto.UserScope(1, "mijia"), StoredCredentials{
+		UserID:       "12345",
+		ServiceToken: "tok",
+		Ssecurity:    base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+	})
+	if err != nil {
+		t.Fatalf("encrypt creds: %v", err)
+	}
+	_, _ = store.UpsertAccount(ctx, AccountRecord{
+		UserID:              1,
+		Country:             "cn",
+		Status:              "active",
+		PollIntervalSeconds: 120,
+		CredentialsEnc:      enc,
+	})
+	_ = store.UpsertDevice(ctx, DeviceRecord{
+		UserID:      1,
+		DID:         "plug1",
+		Model:       "cuco.plug.v3",
+		PollMetrics: []PollMetricConfig{{MetricKey: MetricElectricPowerW, SIID: 3, PIID: 1, Unit: "W", Scale: 1, Kind: "gauge"}},
+	})
+
+	// First run hits 429, logs warning, records error, and sets backoff.
+	if err := svc.RunCollectJob(ctx); err != nil {
+		t.Fatalf("first collect job: %v", err)
+	}
+	if got := cloud.propsCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 cloud props call, got %d", got)
+	}
+	if !strings.Contains(logBuf.String(), "rate limited") {
+		t.Fatalf("expected warning log mentioning rate limited, got: %s", logBuf.String())
+	}
+	acc, _ := store.GetAccount(ctx, 1)
+	if acc.Status != "error" || !strings.Contains(acc.LastError, "429") {
+		t.Fatalf("expected error status with 429 message, got status=%q last_error=%q", acc.Status, acc.LastError)
+	}
+
+	// 3 minutes later: still within 10m Retry-After backoff, must skip cloud call.
+	cur = cur.Add(3 * time.Minute)
+	if err := svc.RunCollectJob(ctx); err != nil {
+		t.Fatalf("second collect job: %v", err)
+	}
+	if got := cloud.propsCalls.Load(); got != 1 {
+		t.Fatalf("expected cloud props call to be skipped during backoff, got %d", got)
+	}
+	res, err := svc.SyncOnVisit(ctx, 1, "Asia/Shanghai", false)
+	if err != nil || !res.Skipped || res.Reason != "rate_limited" {
+		t.Fatalf("expected visit sync to skip with rate_limited, got %+v err=%v", res, err)
+	}
+
+	// After backoff expires and cloud recovers, job polls again and clears error.
+	cloud.mu.Lock()
+	cloud.propsErr = nil
+	cloud.mu.Unlock()
+	cur = cur.Add(8 * time.Minute)
+	if err := svc.RunCollectJob(ctx); err != nil {
+		t.Fatalf("third collect job: %v", err)
+	}
+	if got := cloud.propsCalls.Load(); got != 2 {
+		t.Fatalf("expected 2nd cloud props call after backoff, got %d", got)
+	}
+	acc, _ = store.GetAccount(ctx, 1)
+	if acc.Status != "active" || acc.LastError != "" {
+		t.Fatalf("expected active status and cleared error after recovery, got status=%q last_error=%q", acc.Status, acc.LastError)
 	}
 }

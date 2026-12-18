@@ -13,11 +13,11 @@ type AccountView struct {
 	LastError           string     `json:"last_error"`
 	PollIntervalSeconds int        `json:"poll_interval_seconds"`
 	RawRetentionDays    int        `json:"raw_retention_days"`
-	LastDeviceSyncAt    *time.Time `json:"last_device_sync_at"`
-	LastPollAt          *time.Time `json:"last_poll_at"`
-	LastEventSyncAt     *time.Time `json:"last_event_sync_at"`
-	LastStatSyncAt      *time.Time `json:"last_stat_sync_at"`
-	HistoryImportedAt   *time.Time `json:"history_imported_at"`
+	LastDeviceSyncAt    *time.Time `json:"last_device_sync_at,omitempty"`
+	LastPollAt          *time.Time `json:"last_poll_at,omitempty"`
+	LastEventSyncAt     *time.Time `json:"last_event_sync_at,omitempty"`
+	LastStatSyncAt      *time.Time `json:"last_stat_sync_at,omitempty"`
+	HistoryImportedAt   *time.Time `json:"history_imported_at,omitempty"`
 }
 
 type AccountResponse struct {
@@ -99,7 +99,7 @@ type DeviceView struct {
 	RoomName        string                `json:"room_name"`
 	IsOnline        bool                  `json:"is_online"`
 	IsPoweredOn     *bool                 `json:"is_powered_on,omitempty"`
-	RSSI            *int                  `json:"rssi"`
+	RSSI            *int                  `json:"rssi,omitempty"`
 	FirmwareVersion string                `json:"firmware_version"`
 	LocalIP         string                `json:"local_ip"`
 	SSID            string                `json:"ssid"`
@@ -107,7 +107,7 @@ type DeviceView struct {
 	SupportsPower   bool                  `json:"supports_power"`
 	HasCloudMIoT    bool                  `json:"has_cloud_miot"`
 	SummaryMetrics  []DeviceSummaryMetric `json:"summary_metrics"`
-	LastSeenAt      *time.Time            `json:"last_seen_at"`
+	LastSeenAt      *time.Time            `json:"last_seen_at,omitempty"`
 	UpdatedAt       time.Time             `json:"updated_at"`
 }
 
@@ -141,15 +141,15 @@ type OverviewResponse struct {
 	TotalDevices     int         `json:"total_devices"`
 	OnlineDevices    int         `json:"online_devices"`
 	OfflineDevices   int         `json:"offline_devices"`
-	CurrentPowerW    *float64    `json:"current_power_w"`
-	PeakPowerTodayW  *float64    `json:"peak_power_today_w"`
-	TodayEnergyKWh   *float64    `json:"today_energy_kwh"`
-	YesterdayKWh     *float64    `json:"yesterday_energy_kwh"`
-	MonthEnergyKWh   *float64    `json:"month_energy_kwh"`
-	TotalEnergyKWh   *float64    `json:"total_energy_kwh"`
-	PlugTemperatureC *float64    `json:"plug_temperature_c"`
+	CurrentPowerW    *float64    `json:"current_power_w,omitempty"`
+	PeakPowerTodayW  *float64    `json:"peak_power_today_w,omitempty"`
+	TodayEnergyKWh   *float64    `json:"today_energy_kwh,omitempty"`
+	YesterdayKWh     *float64    `json:"yesterday_energy_kwh,omitempty"`
+	MonthEnergyKWh   *float64    `json:"month_energy_kwh,omitempty"`
+	TotalEnergyKWh   *float64    `json:"total_energy_kwh,omitempty"`
+	PlugTemperatureC *float64    `json:"plug_temperature_c,omitempty"`
 	LowConsumables   int         `json:"low_consumables"`
-	EarliestDataAt   *time.Time  `json:"earliest_data_at"`
+	EarliestDataAt   *time.Time  `json:"earliest_data_at,omitempty"`
 }
 
 type SeriesPoint struct {
@@ -210,7 +210,7 @@ type ConsumableItem struct {
 	DID          string   `json:"did"`
 	DeviceName   string   `json:"device_name"`
 	Description  string   `json:"description"`
-	RemainingPct *float64 `json:"remaining_pct"`
+	RemainingPct *float64 `json:"remaining_pct,omitempty"`
 	RawValue     string   `json:"raw_value"`
 }
 
@@ -226,7 +226,7 @@ type SyncResponse struct {
 	Reason        string     `json:"reason,omitempty"`
 	DevicesSynced int        `json:"devices_synced"`
 	SamplesAdded  int        `json:"samples_added"`
-	LastSyncAt    *time.Time `json:"last_sync_at"`
+	LastSyncAt    *time.Time `json:"last_sync_at,omitempty"`
 }
 
 type HistoryImportStatus struct {
@@ -240,6 +240,6 @@ type HistoryImportStatus struct {
 	PagesFetched    int        `json:"pages_fetched"`
 	Message         string     `json:"message"`
 	Error           string     `json:"error"`
-	StartedAt       *time.Time `json:"started_at"`
-	FinishedAt      *time.Time `json:"finished_at"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 }

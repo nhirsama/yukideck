@@ -42,7 +42,39 @@ const (
 var (
 	ErrUnauthorized   = errors.New("mijia cloud unauthorized")
 	ErrSessionExpired = errors.New("mijia passToken expired")
+	ErrRateLimited    = errors.New("mijia cloud rate limited")
 )
+
+type CloudRateLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *CloudRateLimitError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("mijia cloud HTTP 429 (retry after %s)", e.RetryAfter.Round(time.Second))
+	}
+	return "mijia cloud HTTP 429"
+}
+
+func (e *CloudRateLimitError) Unwrap() error {
+	return ErrRateLimited
+}
+
+func parseRetryAfter(header string, now time.Time) time.Duration {
+	h := strings.TrimSpace(header)
+	if h == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(h); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
 
 // StoredCredentials is serialized and encrypted via core/crypto.EncryptJSON under UserScope(userID, "mijia").
 type StoredCredentials struct {
@@ -601,6 +633,11 @@ func (c *HTTPMijiaClient) callCloud(ctx context.Context, country string, creds S
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrUnauthorized
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &CloudRateLimitError{
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("mijia cloud HTTP %d", resp.StatusCode)
 	}
@@ -762,7 +799,17 @@ func (c *HTTPMijiaClient) GetMIoTProps(ctx context.Context, country string, cred
 	}
 	out := make([]MIoTPropResult, 0, len(reqs))
 	const chunkSize = 15
+	const chunkDelay = 200 * time.Millisecond
 	for i := 0; i < len(reqs); i += chunkSize {
+		if i > 0 {
+			timer := time.NewTimer(chunkDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return out, ctx.Err()
+			case <-timer.C:
+			}
+		}
 		end := i + chunkSize
 		if end > len(reqs) {
 			end = len(reqs)

@@ -279,10 +279,10 @@ function extractGaugePointValue(
   if (statMode === 'p95') {
     return pt.p95 ?? pt.max ?? pt.avg ?? pt.min ?? pt.value;
   }
-  if (pt.avg !== undefined) {
+  if (pt.avg != null) {
     return pt.avg;
   }
-  if (pt.min !== undefined && pt.max !== undefined) {
+  if (pt.min != null && pt.max != null) {
     return Number(((pt.min + pt.max) / 2).toFixed(1));
   }
   return pt.max ?? pt.min ?? pt.value;
@@ -511,7 +511,7 @@ export default function MijiaPage() {
       if (Number.isNaN(ms)) continue;
       const primary = extractGaugePointValue(pt, mainGran, gaugeStatMode);
       const rangeBand =
-        mainGran !== 'raw' && pt.min !== undefined && pt.max !== undefined
+        mainGran !== 'raw' && pt.min != null && pt.max != null
           ? ([pt.min, pt.max] as [number, number])
           : undefined;
       byTs.set(ms, { tsMs: ms, primary, rangeBand });
@@ -559,7 +559,7 @@ export default function MijiaPage() {
   const gaugeAxis = useMemo(() => {
     let maxV = 0;
     for (const d of combinedGaugeData) {
-      if (d.primary !== undefined && d.primary > maxV) maxV = d.primary;
+      if (d.primary != null && d.primary > maxV) maxV = d.primary;
       if (d.rangeBand && d.rangeBand[1] > maxV) maxV = d.rangeBand[1];
     }
     return buildNiceAxis(maxV, 0);
@@ -569,7 +569,7 @@ export default function MijiaPage() {
     let minV = Number.POSITIVE_INFINITY;
     let maxV = Number.NEGATIVE_INFINITY;
     for (const d of combinedGaugeData) {
-      if (d.temp !== undefined) {
+      if (d.temp != null) {
         if (d.temp < minV) minV = d.temp;
         if (d.temp > maxV) maxV = d.temp;
       }
@@ -583,7 +583,7 @@ export default function MijiaPage() {
   }, [combinedGaugeData]);
 
   const hasTempData = useMemo(
-    () => showTempOverlay && combinedGaugeData.some((d) => d.temp !== undefined),
+    () => showTempOverlay && combinedGaugeData.some((d) => d.temp != null),
     [showTempOverlay, combinedGaugeData],
   );
 
@@ -742,8 +742,8 @@ export default function MijiaPage() {
             {formatNumber(overview?.current_power_w, 'W')}
           </div>
           <div className="mt-1.5 text-[11px] sm:text-xs text-zinc-400 tabular-nums">
-            {overview?.peak_power_today_w !== undefined ? `今日峰值 ${overview.peak_power_today_w.toFixed(0)} W` : '—'}
-            {overview?.plug_temperature_c !== undefined ? ` · ${overview.plug_temperature_c.toFixed(0)} ℃` : ''}
+            {overview?.peak_power_today_w != null ? `今日峰值 ${overview.peak_power_today_w.toFixed(0)} W` : '—'}
+            {overview?.plug_temperature_c != null ? ` · ${overview.plug_temperature_c.toFixed(0)} ℃` : ''}
           </div>
         </div>
 
@@ -756,7 +756,7 @@ export default function MijiaPage() {
             {formatNumber(overview?.today_energy_kwh, 'kWh')}
           </div>
           <div className="mt-1.5 text-[11px] sm:text-xs text-zinc-400 tabular-nums">
-            {overview?.yesterday_energy_kwh !== undefined
+            {overview?.yesterday_energy_kwh != null
               ? `昨日 ${overview.yesterday_energy_kwh.toFixed(2)} kWh`
               : '—'}
           </div>
@@ -771,7 +771,7 @@ export default function MijiaPage() {
             {formatNumber(overview?.month_energy_kwh, 'kWh')}
           </div>
           <div className="mt-1.5 text-[11px] sm:text-xs text-zinc-400 tabular-nums">
-            {overview?.total_energy_kwh !== undefined
+            {overview?.total_energy_kwh != null
               ? `累计 ${overview.total_energy_kwh.toFixed(1)} kWh`
               : '—'}
           </div>
@@ -862,11 +862,11 @@ export default function MijiaPage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-[15px] font-medium text-zinc-900">用电量</h2>
-                  {energySeries?.summary.total !== undefined && (
+                  {energySeries?.summary.total != null && (
                     <p className="text-xs text-zinc-500 mt-0.5 tabular-nums">
                       合计 {energySeries.summary.total.toFixed(2)} kWh
-                      {energySeries.summary.avg !== undefined && ` · 均值 ${energySeries.summary.avg.toFixed(2)} kWh`}
-                      {energySeries.summary.max !== undefined && ` · 峰值 ${energySeries.summary.max.toFixed(2)} kWh`}
+                      {energySeries.summary.avg != null && ` · 均值 ${energySeries.summary.avg.toFixed(2)} kWh`}
+                      {energySeries.summary.max != null && ` · 峰值 ${energySeries.summary.max.toFixed(2)} kWh`}
                     </p>
                   )}
                 </div>
@@ -927,19 +927,19 @@ export default function MijiaPage() {
                     {showTempOverlay ? '实时功率与温度' : gaugeSeries?.label || '指标趋势'}
                   </h2>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500 mt-0.5 tabular-nums">
-                    {gaugeSeries?.summary.avg !== undefined && (
+                    {gaugeSeries?.summary.avg != null && (
                       <span>均值 {gaugeSeries.summary.avg.toFixed(1)} {gaugeSeries.unit}</span>
                     )}
-                    {gaugeSeries?.summary.p95 !== undefined && (
+                    {gaugeSeries?.summary.p95 != null && (
                       <span className="text-sky-700">P95 {gaugeSeries.summary.p95.toFixed(1)} {gaugeSeries.unit}</span>
                     )}
-                    {gaugeSeries?.summary.max !== undefined && (
+                    {gaugeSeries?.summary.max != null && (
                       <span>峰值 {gaugeSeries.summary.max.toFixed(1)} {gaugeSeries.unit}</span>
                     )}
-                    {gaugeSeries?.summary.min !== undefined && (
+                    {gaugeSeries?.summary.min != null && (
                       <span>谷值 {gaugeSeries.summary.min.toFixed(1)} {gaugeSeries.unit}</span>
                     )}
-                    {hasTempData && tempSeries?.summary.avg !== undefined && (
+                    {hasTempData && tempSeries?.summary.avg != null && (
                       <span className="text-amber-600">
                         温度 {tempSeries.summary.avg.toFixed(1)} ℃
                       </span>
@@ -1162,11 +1162,11 @@ export default function MijiaPage() {
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-zinc-800 truncate">{c.device_name}</span>
                       <span className="tabular-nums text-zinc-600">
-                        {c.remaining_pct !== undefined ? `${c.remaining_pct.toFixed(0)}%` : c.raw_value}
+                        {c.remaining_pct != null ? `${c.remaining_pct.toFixed(0)}%` : c.raw_value}
                       </span>
                     </div>
                     <div className="text-[11px] text-zinc-500">{c.description}</div>
-                    {c.remaining_pct !== undefined && (
+                    {c.remaining_pct != null && (
                       <div className="h-1.5 rounded-full bg-zinc-100 overflow-hidden">
                         <div
                           className={`h-full ${c.remaining_pct <= 20 ? 'bg-rose-500' : 'bg-emerald-500'}`}
