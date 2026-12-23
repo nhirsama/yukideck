@@ -204,7 +204,7 @@ jobs:
         working-directory: collector
         env:
           YUKIDECK_COLLECTOR_VERSION: ${{ needs.validate.outputs.version }}
-        run: cargo test --locked --target ${{ matrix.target }}
+        run: cargo test --release --locked --target ${{ matrix.target }}
 
       - name: Build release binary
         working-directory: collector
