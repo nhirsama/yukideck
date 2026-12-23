@@ -230,6 +230,7 @@ fn has_speed_tier_suffix(model: &str) -> bool {
         || lower.ends_with("-ultrafast")
 }
 
+#[cfg(test)]
 pub fn aggregate_messages_with_stats(
     messages: &[UnifiedMessage],
     cutoff: Option<DateTime<Utc>>,
