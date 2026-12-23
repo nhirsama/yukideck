@@ -353,9 +353,7 @@ pub fn aggregate_messages_with_home(
         }
 
         let (sidecar_sub, sidecar_parent) = sidecar
-            .subagent_meta
-            .get(&(agent.clone(), session_id.clone()))
-            .cloned()
+            .lookup_subagent_meta(&agent, &session_id)
             .unwrap_or((false, String::new()));
         let msg_parent = msg
             .parent_session_id
@@ -1168,5 +1166,64 @@ mod tests {
         assert_eq!(batches[1].0[0].session_id, "s2");
         assert_eq!(batches[1].0[1].session_id, "s2");
         assert_eq!(batches[2].0.len(), 1);
+    }
+
+    #[test]
+    fn test_antigravity_subagent_meta_attaches_parent_and_legacy_fallback() {
+        let ts = DateTime::parse_from_rfc3339("2026-12-23T18:10:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let make_msg = |client: &str, sid: &str| {
+            UnifiedMessage::new(
+                client,
+                "gemini-3.5-flash-high",
+                "google",
+                sid,
+                ts,
+                TokenBreakdown {
+                    input: 1000,
+                    output: 200,
+                    cache_read: 500,
+                    cache_write: 0,
+                    cache_write_1h: 0,
+                    reasoning: 50,
+                },
+                0.0,
+            )
+        };
+
+        let mut sidecar = ToolSidecar::default();
+        sidecar.subagent_meta.insert(
+            ("antigravity-cli".into(), "sub-cli".into()),
+            (true, "root-cli".into()),
+        );
+        sidecar.subagent_meta.insert(
+            ("antigravity-extension".into(), "sub-ext".into()),
+            (true, "root-ext".into()),
+        );
+
+        let slices = aggregate_messages(
+            &[
+                make_msg("antigravity-cli", "root-cli"),
+                make_msg("antigravity-cli", "sub-cli"),
+                make_msg("antigravity", "sub-ext"),
+            ],
+            None,
+            ProjectPrivacy::Name,
+            &sidecar,
+        );
+        assert_eq!(slices.len(), 3);
+
+        let root_cli = slices.iter().find(|s| s.session_id == "root-cli").unwrap();
+        assert!(!root_cli.is_subagent);
+        assert!(root_cli.parent_session_id.is_empty());
+
+        let sub_cli = slices.iter().find(|s| s.session_id == "sub-cli").unwrap();
+        assert!(sub_cli.is_subagent);
+        assert_eq!(sub_cli.parent_session_id, "root-cli");
+
+        let sub_legacy = slices.iter().find(|s| s.session_id == "sub-ext").unwrap();
+        assert!(sub_legacy.is_subagent);
+        assert_eq!(sub_legacy.parent_session_id, "root-ext");
     }
 }

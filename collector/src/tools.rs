@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-const TOOL_CACHE_VERSION: u32 = 2;
+const TOOL_CACHE_VERSION: u32 = 3;
 const MAX_CACHED_FILES: usize = 8_000;
 
 #[derive(Debug, Default)]
@@ -79,12 +79,32 @@ struct CachedOpenCodeDb {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedAntigravitySummaryDb {
+    sig: SqliteFileSig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subagent_meta: Vec<(String, bool, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    covered_sessions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedAntigravityConvDb {
+    sig: SqliteFileSig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent: Option<(bool, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ToolCache {
     version: u32,
     #[serde(default)]
     files: HashMap<String, CachedFileEntry>,
     #[serde(default)]
     opencode_dbs: HashMap<String, CachedOpenCodeDb>,
+    #[serde(default)]
+    antigravity_summaries: HashMap<String, CachedAntigravitySummaryDb>,
+    #[serde(default)]
+    antigravity_conv_dbs: HashMap<String, CachedAntigravityConvDb>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -95,6 +115,8 @@ impl Default for ToolCache {
             version: TOOL_CACHE_VERSION,
             files: HashMap::new(),
             opencode_dbs: HashMap::new(),
+            antigravity_summaries: HashMap::new(),
+            antigravity_conv_dbs: HashMap::new(),
             dirty: false,
         }
     }
@@ -126,6 +148,18 @@ impl ToolCache {
             let remove_count = entries.len().saturating_sub(MAX_CACHED_FILES);
             for (k, _) in entries.into_iter().take(remove_count) {
                 self.files.remove(&k);
+            }
+        }
+        if self.antigravity_conv_dbs.len() > MAX_CACHED_FILES {
+            let mut entries: Vec<(String, u64)> = self
+                .antigravity_conv_dbs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.sig.db_modified_ns.max(v.sig.wal_modified_ns)))
+                .collect();
+            entries.sort_unstable_by_key(|(_, m)| *m);
+            let remove_count = entries.len().saturating_sub(MAX_CACHED_FILES);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                self.antigravity_conv_dbs.remove(&k);
             }
         }
         if let Some(parent) = path.parent() {
@@ -194,11 +228,14 @@ impl ToolSidecar {
 
         if wants("antigravity-cli") {
             let gemini_dir = std::env::var("GEMINI_CLI_HOME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| home_dir.join(".gemini"));
-            scan_antigravity_tools(
+                .unwrap_or_else(|| home_dir.join(".gemini"));
+            scan_antigravity_root(
                 "antigravity-cli",
-                &gemini_dir.join("antigravity-cli").join("brain"),
+                &gemini_dir.join("antigravity-cli"),
                 cutoff,
                 &mut cache,
                 &mut out,
@@ -206,14 +243,32 @@ impl ToolSidecar {
         }
 
         if wants("antigravity") || wants("antigravity-extension") {
-            let gemini_dir = home_dir.join(".gemini");
-            scan_antigravity_tools(
-                "antigravity-extension",
-                &gemini_dir.join("antigravity").join("brain"),
-                cutoff,
-                &mut cache,
-                &mut out,
-            );
+            let mut gemini_homes = vec![home_dir.join(".gemini")];
+            if let Ok(env_home) = std::env::var("GEMINI_CLI_HOME") {
+                let trimmed = env_home.trim();
+                if !trimmed.is_empty() {
+                    gemini_homes.push(PathBuf::from(trimmed));
+                }
+            }
+            let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+            for gemini_dir in gemini_homes {
+                for app_dir in ["antigravity", "antigravity-insiders"] {
+                    let root = gemini_dir.join(app_dir);
+                    if !root.is_dir() {
+                        continue;
+                    }
+                    let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                    if seen_roots.insert(canon) {
+                        scan_antigravity_root(
+                            "antigravity-extension",
+                            &root,
+                            cutoff,
+                            &mut cache,
+                            &mut out,
+                        );
+                    }
+                }
+            }
         }
 
         if wants("opencode") {
@@ -232,6 +287,31 @@ impl ToolSidecar {
             .get(&(agent.to_string(), session_id.to_string()))
             .map(String::as_str)
             .unwrap_or(session_id)
+    }
+
+    pub fn lookup_subagent_meta(&self, agent: &str, session_id: &str) -> Option<(bool, String)> {
+        let mut agent_candidates = vec![agent];
+        if agent == "antigravity" {
+            agent_candidates.push("antigravity-extension");
+        }
+        for a_cand in agent_candidates {
+            if let Some(meta) = self
+                .subagent_meta
+                .get(&(a_cand.to_string(), session_id.to_string()))
+            {
+                return Some(meta.clone());
+            }
+            let canonical = self.resolve_session_id(a_cand, session_id);
+            if canonical != session_id {
+                if let Some(meta) = self
+                    .subagent_meta
+                    .get(&(a_cand.to_string(), canonical.to_string()))
+                {
+                    return Some(meta.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn lookup_model_tool_calls(
@@ -460,6 +540,19 @@ fn file_recently_modified(path: &Path, cutoff: Option<DateTime<Utc>>) -> bool {
     let dt: DateTime<Utc> = mtime.into();
     // Add 1h margin for safety
     dt >= (min_time - Duration::hours(1))
+}
+
+fn sqlite_recently_modified(db_path: &Path, cutoff: Option<DateTime<Utc>>) -> bool {
+    if cutoff.is_none() {
+        return true;
+    }
+    if file_recently_modified(db_path, cutoff) {
+        return true;
+    }
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    wal_path.exists() && file_recently_modified(&wal_path, cutoff)
 }
 
 fn truncate_hour(ts: DateTime<Utc>) -> DateTime<Utc> {
@@ -897,6 +990,486 @@ fn parse_pi_tool_file(path: &Path) -> FileScanResult {
         }
     }
     res
+}
+
+fn scan_antigravity_root(
+    agent: &str,
+    ag_root: &Path,
+    cutoff: Option<DateTime<Utc>>,
+    cache: &mut ToolCache,
+    out: &mut ToolSidecar,
+) {
+    if !ag_root.exists() {
+        return;
+    }
+    scan_antigravity_tools(agent, &ag_root.join("brain"), cutoff, cache, out);
+
+    let mut covered_sessions: HashSet<String> = HashSet::new();
+    let summary_db = ag_root.join("conversation_summaries.db");
+    if summary_db.is_file() {
+        scan_antigravity_summary_db_cached(agent, &summary_db, cache, out, &mut covered_sessions);
+    }
+
+    let conv_dir = ag_root.join("conversations");
+    if conv_dir.is_dir() {
+        scan_antigravity_conv_dbs_fallback(
+            agent,
+            &conv_dir,
+            cutoff,
+            &covered_sessions,
+            cache,
+            out,
+        );
+    }
+
+    flatten_agent_subagent_roots(agent, out);
+}
+
+fn scan_antigravity_summary_db_cached(
+    agent: &str,
+    db_path: &Path,
+    cache: &mut ToolCache,
+    out: &mut ToolSidecar,
+    covered_sessions: &mut HashSet<String>,
+) {
+    let key = db_path.to_string_lossy().to_string();
+    let sig = sqlite_signature(db_path);
+
+    if let Some(ref cur_sig) = sig {
+        if let Some(cached) = cache.antigravity_summaries.get(&key) {
+            if cached.sig == *cur_sig {
+                for sid in &cached.covered_sessions {
+                    covered_sessions.insert(sid.clone());
+                }
+                for (sid, is_sub, parent) in &cached.subagent_meta {
+                    out.subagent_meta
+                        .entry((agent.to_string(), sid.clone()))
+                        .or_insert_with(|| (*is_sub, parent.clone()));
+                }
+                return;
+            }
+        }
+    }
+
+    let Some((subagent_meta, covered)) = scan_antigravity_summary_db(db_path) else {
+        return;
+    };
+
+    for sid in &covered {
+        covered_sessions.insert(sid.clone());
+    }
+    for (sid, is_sub, parent) in &subagent_meta {
+        out.subagent_meta
+            .entry((agent.to_string(), sid.clone()))
+            .or_insert_with(|| (*is_sub, parent.clone()));
+    }
+
+    if let Some(cur_sig) = sig {
+        cache.antigravity_summaries.insert(
+            key,
+            CachedAntigravitySummaryDb {
+                sig: cur_sig,
+                subagent_meta,
+                covered_sessions: covered,
+            },
+        );
+        cache.dirty = true;
+    }
+}
+
+fn scan_antigravity_summary_db(db_path: &Path) -> Option<(Vec<(String, bool, String)>, Vec<String>)> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    conn.execute_batch("BEGIN DEFERRED").ok()?;
+
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut direct_parents: HashMap<String, String> = HashMap::new();
+    let mut explicit_roots: HashMap<String, String> = HashMap::new();
+    let mut subagent_ids: HashSet<String> = HashSet::new();
+
+    if table_exists(&conn, "conversation_summaries") {
+        let cols = table_columns(&conn, "conversation_summaries");
+        if cols.contains("conversation_id") {
+            let parent_expr = if cols.contains("parent_conversation_id") {
+                "COALESCE(parent_conversation_id, '')"
+            } else {
+                "''"
+            };
+            let depth_expr = if cols.contains("nesting_depth") {
+                "COALESCE(nesting_depth, 0)"
+            } else {
+                "0"
+            };
+            let raw_expr = if cols.contains("raw_summary") {
+                "raw_summary"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT conversation_id, {parent_expr}, {depth_expr}, {raw_expr} \
+                 FROM conversation_summaries"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default(),
+                        row.get::<_, Option<i64>>(2).ok().flatten().unwrap_or(0),
+                        row.get::<_, Option<Vec<u8>>>(3).ok().flatten(),
+                    ))
+                }) {
+                    for (cid_raw, parent_raw, depth, raw_blob) in rows.flatten() {
+                        let cid = cid_raw.trim().to_string();
+                        if cid.is_empty() {
+                            continue;
+                        }
+                        covered.insert(cid.clone());
+
+                        let mut direct_parent = parent_raw.trim().to_string();
+                        if direct_parent == cid {
+                            direct_parent.clear();
+                        }
+                        let mut explicit_root = String::new();
+                        let mut is_sub = !direct_parent.is_empty() || depth > 0;
+
+                        if let Some(ref blob) = raw_blob {
+                            let (blob_sub, blob_parent, blob_root) =
+                                parse_antigravity_raw_summary_blob(blob, &cid);
+                            if blob_sub {
+                                is_sub = true;
+                            }
+                            if direct_parent.is_empty() && !blob_parent.is_empty() {
+                                direct_parent = blob_parent;
+                            }
+                            if !blob_root.is_empty() {
+                                explicit_root = blob_root;
+                            }
+                        }
+
+                        if !direct_parent.is_empty() {
+                            direct_parents.insert(cid.clone(), direct_parent);
+                        }
+                        if !explicit_root.is_empty() {
+                            explicit_roots.insert(cid.clone(), explicit_root);
+                        }
+                        if is_sub {
+                            subagent_ids.insert(cid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if table_exists(&conn, "conversation_parents") {
+        let cols = table_columns(&conn, "conversation_parents");
+        if cols.contains("conversation_id") && cols.contains("parent_id") {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default(),
+                    ))
+                }) {
+                    for (cid_raw, parent_raw) in rows.flatten() {
+                        let cid = cid_raw.trim().to_string();
+                        let pid = parent_raw.trim().to_string();
+                        if cid.is_empty() || pid.is_empty() || pid == cid {
+                            continue;
+                        }
+                        covered.insert(cid.clone());
+                        direct_parents.entry(cid.clone()).or_insert(pid);
+                        subagent_ids.insert(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut subagent_meta: Vec<(String, bool, String)> = Vec::with_capacity(subagent_ids.len());
+    for cid in subagent_ids {
+        let root = resolve_antigravity_root_parent(
+            &cid,
+            direct_parents.get(&cid).map(String::as_str),
+            explicit_roots.get(&cid).map(String::as_str),
+            &direct_parents,
+        );
+        subagent_meta.push((cid, true, root));
+    }
+
+    Some((subagent_meta, covered.into_iter().collect()))
+}
+
+fn scan_antigravity_conv_dbs_fallback(
+    agent: &str,
+    conv_dir: &Path,
+    cutoff: Option<DateTime<Utc>>,
+    covered_sessions: &HashSet<String>,
+    cache: &mut ToolCache,
+    out: &mut ToolSidecar,
+) {
+    let Ok(entries) = fs::read_dir(conv_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("db") {
+            continue;
+        }
+        let conv_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if conv_id.is_empty() || covered_sessions.contains(&conv_id) {
+            continue;
+        }
+        if !sqlite_recently_modified(&path, cutoff) {
+            continue;
+        }
+
+        let key = path.to_string_lossy().to_string();
+        let sig = sqlite_signature(&path);
+        if let Some(ref cur_sig) = sig {
+            if let Some(cached) = cache.antigravity_conv_dbs.get(&key) {
+                if cached.sig == *cur_sig {
+                    if let Some((is_sub, ref parent)) = cached.subagent {
+                        out.subagent_meta
+                            .entry((agent.to_string(), conv_id))
+                            .or_insert_with(|| (is_sub, parent.clone()));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let subagent = read_antigravity_conv_db_subagent(&path, &conv_id);
+        if let Some((is_sub, ref parent)) = subagent {
+            out.subagent_meta
+                .entry((agent.to_string(), conv_id))
+                .or_insert_with(|| (is_sub, parent.clone()));
+        }
+        if let Some(cur_sig) = sig {
+            cache.antigravity_conv_dbs.insert(
+                key,
+                CachedAntigravityConvDb {
+                    sig: cur_sig,
+                    subagent,
+                },
+            );
+            cache.dirty = true;
+        }
+    }
+}
+
+fn read_antigravity_conv_db_subagent(db_path: &Path, conv_id: &str) -> Option<(bool, String)> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    if !table_exists(&conn, "trajectory_metadata_blob") {
+        return None;
+    }
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob LIMIT 1",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .ok()?;
+    let (is_sub, direct_parent, root_parent) =
+        parse_antigravity_trajectory_meta_blob(&blob, conv_id);
+    if !is_sub {
+        return None;
+    }
+    let parent = if !root_parent.is_empty() {
+        root_parent
+    } else {
+        direct_parent
+    };
+    Some((true, parent))
+}
+
+fn resolve_antigravity_root_parent(
+    cid: &str,
+    direct_parent: Option<&str>,
+    explicit_root: Option<&str>,
+    direct_parents: &HashMap<String, String>,
+) -> String {
+    let start = explicit_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != cid)
+        .or_else(|| {
+            direct_parent
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != cid)
+        });
+    let Some(first) = start else {
+        return String::new();
+    };
+    let mut cur = first.to_string();
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(cid.to_string());
+    visited.insert(cur.clone());
+    for _ in 0..32 {
+        let Some(next) = direct_parents.get(&cur) else {
+            break;
+        };
+        let next = next.trim();
+        if next.is_empty() || !visited.insert(next.to_string()) {
+            break;
+        }
+        cur = next.to_string();
+    }
+    cur
+}
+
+fn flatten_agent_subagent_roots(agent: &str, out: &mut ToolSidecar) {
+    let parent_map: HashMap<String, String> = out
+        .subagent_meta
+        .iter()
+        .filter(|((a, _), (is_sub, p))| a == agent && *is_sub && !p.is_empty())
+        .map(|((_, sid), (_, p))| (sid.clone(), p.clone()))
+        .collect();
+    if parent_map.is_empty() {
+        return;
+    }
+    for ((a, sid), (is_sub, parent)) in &mut out.subagent_meta {
+        if a != agent || !*is_sub || parent.is_empty() {
+            continue;
+        }
+        let resolved = resolve_antigravity_root_parent(sid, Some(parent.as_str()), None, &parent_map);
+        if !resolved.is_empty() {
+            *parent = resolved;
+        }
+    }
+}
+
+/// Minimal protobuf wire-format reader for Antigravity `trajectory_metadata_blob` and `raw_summary`.
+enum ProtoWire<'a> {
+    Varint(u64),
+    Len(&'a [u8]),
+    Skip,
+}
+
+struct ProtoCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ProtoCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_varint(&mut self) -> Option<u64> {
+        let mut result: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let byte = *self.buf.get(self.pos)?;
+            self.pos += 1;
+            result |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(result);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    fn next_field(&mut self) -> Option<(u64, ProtoWire<'a>)> {
+        if self.pos >= self.buf.len() {
+            return None;
+        }
+        let tag = self.read_varint()?;
+        let field = tag >> 3;
+        let wire = match tag & 0x7 {
+            0 => ProtoWire::Varint(self.read_varint()?),
+            1 => {
+                self.pos = self.pos.checked_add(8).filter(|&p| p <= self.buf.len())?;
+                ProtoWire::Skip
+            }
+            2 => {
+                let len = usize::try_from(self.read_varint()?).ok()?;
+                let end = self.pos.checked_add(len).filter(|&p| p <= self.buf.len())?;
+                let slice = &self.buf[self.pos..end];
+                self.pos = end;
+                ProtoWire::Len(slice)
+            }
+            5 => {
+                self.pos = self.pos.checked_add(4).filter(|&p| p <= self.buf.len())?;
+                ProtoWire::Skip
+            }
+            _ => return None,
+        };
+        Some((field, wire))
+    }
+}
+
+/// Decodes Antigravity `trajectory_metadata_blob`:
+/// - `#5` (string): `parent_conversation_id` (present only on subagents)
+/// - `#6` (string): `root_conversation_id` (equals `conv_id` on root sessions; root ancestor on subagents)
+/// - `#17` (varint): `nesting_depth` (>= 1 on subagents)
+fn parse_antigravity_trajectory_meta_blob(blob: &[u8], conv_id: &str) -> (bool, String, String) {
+    let mut cursor = ProtoCursor::new(blob);
+    let mut direct_parent = String::new();
+    let mut root_parent = String::new();
+    let mut depth: u64 = 0;
+
+    while let Some((field, wire)) = cursor.next_field() {
+        match (field, wire) {
+            (5, ProtoWire::Len(bytes)) => {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed != conv_id {
+                        direct_parent = trimmed.to_string();
+                    }
+                }
+            }
+            (6, ProtoWire::Len(bytes)) => {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed != conv_id {
+                        root_parent = trimmed.to_string();
+                    }
+                }
+            }
+            (17, ProtoWire::Varint(v)) => {
+                depth = v;
+            }
+            _ => {}
+        }
+    }
+
+    let is_subagent = !direct_parent.is_empty() || !root_parent.is_empty() || depth > 0;
+    (is_subagent, direct_parent, root_parent)
+}
+
+/// Extracts embedded `trajectory_metadata_blob` from `conversation_summaries.raw_summary` field `#17`.
+fn parse_antigravity_raw_summary_blob(blob: &[u8], conv_id: &str) -> (bool, String, String) {
+    let mut cursor = ProtoCursor::new(blob);
+    while let Some((field, wire)) = cursor.next_field() {
+        if field == 17 {
+            if let ProtoWire::Len(inner) = wire {
+                return parse_antigravity_trajectory_meta_blob(inner, conv_id);
+            }
+        }
+    }
+    (false, String::new(), String::new())
 }
 
 fn scan_antigravity_tools(
@@ -2162,6 +2735,213 @@ mod tests {
             .expect("v2 session_message without time_created should still extract tools");
         assert_eq!(t_v2.get("edit"), Some(&1));
         assert_eq!(t_v2.get("read"), Some(&1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pb_varint(mut val: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn pb_field_varint(field: u64, val: u64) -> Vec<u8> {
+        let mut out = pb_varint(field << 3);
+        out.extend(pb_varint(val));
+        out
+    }
+
+    fn pb_field_bytes(field: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = pb_varint((field << 3) | 2);
+        out.extend(pb_varint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_ag_traj_blob(parent: Option<&str>, root: Option<&str>, depth: Option<u64>) -> Vec<u8> {
+        let mut blob = Vec::new();
+        if let Some(p) = parent {
+            blob.extend(pb_field_bytes(5, p.as_bytes()));
+        }
+        if let Some(r) = root {
+            blob.extend(pb_field_bytes(6, r.as_bytes()));
+        }
+        if let Some(d) = depth {
+            blob.extend(pb_field_varint(17, d));
+        }
+        blob
+    }
+
+    #[test]
+    fn test_antigravity_subagent_summary_db_and_fallback_conv_dbs() {
+        let dir = unique_tmp_dir("antigravity-subagents");
+        let conv_dir = dir.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        // 1. Create conversation_summaries.db covering root, depth-1 subagent, depth-2 nested
+        //    subagent (with deleted intermediate parent recovered from raw_summary.#17.#6),
+        //    and a conversation_parents fallback row.
+        let summary_db = dir.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&summary_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    raw_summary BLOB
+                );
+                CREATE TABLE conversation_parents (
+                    conversation_id TEXT PRIMARY KEY,
+                    parent_id TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+
+            let root_raw = pb_field_bytes(17, &make_ag_traj_blob(None, Some("conv-root"), None));
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', 0, ?2)",
+                rusqlite::params!["conv-root", root_raw],
+            )
+            .unwrap();
+
+            let sub1_raw = pb_field_bytes(
+                17,
+                &make_ag_traj_blob(Some("conv-root"), Some("conv-root"), Some(1)),
+            );
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'conv-root', 1, ?2)",
+                rusqlite::params!["conv-sub-1", sub1_raw],
+            )
+            .unwrap();
+
+            // Nested depth-2 subagent whose direct parent is conv-sub-1 (no raw_summary -> walks chain)
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'conv-sub-1', 2, NULL)",
+                rusqlite::params!["conv-sub-2-walk"],
+            )
+            .unwrap();
+
+            // Nested depth-2 subagent whose direct parent was deleted, but raw_summary.#17.#6 has root!
+            let sub2_orphan_raw = pb_field_bytes(
+                17,
+                &make_ag_traj_blob(Some("conv-deleted-mid"), Some("conv-root"), Some(2)),
+            );
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'conv-deleted-mid', 2, ?2)",
+                rusqlite::params!["conv-sub-2-blob", sub2_orphan_raw],
+            )
+            .unwrap();
+
+            // Extra row via conversation_parents table
+            conn.execute(
+                "INSERT INTO conversation_parents VALUES ('conv-sub-parents-tbl', 'conv-sub-1')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 2. Create uncovered per-conversation .db files (simulating a brand-new subagent not yet
+        //    flushed to conversation_summaries.db, plus an uncovered top-level conversation).
+        let write_conv_db = |cid: &str, blob: Vec<u8>| {
+            let p = conv_dir.join(format!("{cid}.db"));
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",
+                rusqlite::params![blob],
+            )
+            .unwrap();
+        };
+        write_conv_db(
+            "conv-uncovered-top",
+            make_ag_traj_blob(None, Some("conv-uncovered-top"), None),
+        );
+        write_conv_db(
+            "conv-uncovered-sub",
+            make_ag_traj_blob(Some("conv-sub-1"), Some("conv-root"), Some(2)),
+        );
+        // Uncovered depth-2 DB with ONLY #5 (direct parent = conv-sub-1, no #6) -> must flatten to conv-root
+        write_conv_db(
+            "conv-uncovered-chain",
+            make_ag_traj_blob(Some("conv-sub-1"), None, Some(2)),
+        );
+
+        let mut cache = ToolCache::default();
+        let mut sidecar = ToolSidecar::default();
+        scan_antigravity_root("antigravity-cli", &dir, None, &mut cache, &mut sidecar);
+
+        assert_eq!(sidecar.lookup_subagent_meta("antigravity-cli", "conv-root"), None);
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-uncovered-top"),
+            None
+        );
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-sub-1"),
+            Some((true, "conv-root".to_string()))
+        );
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-sub-2-walk"),
+            Some((true, "conv-root".to_string()))
+        );
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-sub-2-blob"),
+            Some((true, "conv-root".to_string()))
+        );
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-sub-parents-tbl"),
+            Some((true, "conv-root".to_string()))
+        );
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-uncovered-sub"),
+            Some((true, "conv-root".to_string()))
+        );
+        assert_eq!(
+            sidecar.lookup_subagent_meta("antigravity-cli", "conv-uncovered-chain"),
+            Some((true, "conv-root".to_string()))
+        );
+
+        // Second scan must hit cache cleanly for both summary DB and fallback conv DBs.
+        let cache_file = dir.join("tool-cache.json");
+        cache.save_if_dirty(&cache_file);
+        let mut cache2 = ToolCache::load(&cache_file);
+        let mut sidecar2 = ToolSidecar::default();
+        scan_antigravity_root("antigravity-cli", &dir, None, &mut cache2, &mut sidecar2);
+        assert!(!cache2.dirty, "second scan on unchanged antigravity DBs must hit cache");
+        assert_eq!(
+            sidecar2.lookup_subagent_meta("antigravity-cli", "conv-sub-1"),
+            Some((true, "conv-root".to_string()))
+        );
+        assert_eq!(
+            sidecar2.lookup_subagent_meta("antigravity-cli", "conv-uncovered-sub"),
+            Some((true, "conv-root".to_string()))
+        );
+
+        // Verify `antigravity` legacy agent falls back to `antigravity-extension` subagent metadata.
+        let mut ext_sidecar = ToolSidecar::default();
+        let mut ext_cache = ToolCache::default();
+        scan_antigravity_root(
+            "antigravity-extension",
+            &dir,
+            None,
+            &mut ext_cache,
+            &mut ext_sidecar,
+        );
+        assert_eq!(
+            ext_sidecar.lookup_subagent_meta("antigravity", "conv-sub-1"),
+            Some((true, "conv-root".to_string()))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
