@@ -26,9 +26,10 @@ const (
 )
 
 var (
-	reTagSuffix     = regexp.MustCompile(`:(?:free|beta|extended|thinking|exacto|floor|nitro)$`)
-	reContextSuffix = regexp.MustCompile(`:(ctx>\d+[km])$`)
-	reDateSuffix    = regexp.MustCompile(`(?:[-@](?:20\d{6}|20\d{2}-\d{2}-\d{2})|-v\d+:\d+)$`)
+	reTagSuffix          = regexp.MustCompile(`:(?:free|beta|extended|thinking|exacto|floor|nitro)$`)
+	reContextSuffix      = regexp.MustCompile(`:(ctx>\d+[km])$`)
+	reDateSuffix         = regexp.MustCompile(`(?:[-@](?:20\d{6}|20\d{2}-\d{2}-\d{2})|-v\d+:\d+)$`)
+	reGeminiEffortSuffix = regexp.MustCompile(`^(gemini-.+?)(?:-tiered(?:-(?:xhigh|high|medium|extra-low|low))?|-(?:xhigh|high|medium|extra-low|low))$`)
 
 	dotChannelPrefixes = []string{
 		"us.anthropic.",
@@ -228,13 +229,24 @@ var builtinAliasRules = []builtinAliasRule{
 	{pattern: "claude-3-5-haiku*", canonical: "claude-3.5-haiku"},
 	{pattern: "claude-3.5-haiku*", canonical: "claude-3.5-haiku"},
 
-	// Google Gemini 4 aliases
+	// Google Gemini 4 & Helium aliases (collapse effort/routing variants such as
+	// -high/-xhigh/-medium/-low/-tiered-high/-preview and Antigravity orchestrator/worker IDs)
 	{pattern: "gemini-4.0-neon*", canonical: "gemini-4-neon"},
+	{pattern: "gemini-4-neon*", canonical: "gemini-4-neon"},
+	{pattern: "gemini-pro-orchestrator-neon*", canonical: "gemini-4-neon"},
 	{pattern: "gemini-4.0-carbon*", canonical: "gemini-4-carbon"},
+	{pattern: "gemini-4-carbon*", canonical: "gemini-4-carbon"},
+	{pattern: "gemini-pro-orchestrator-argon*", canonical: "gemini-4-argon"},
+	{pattern: "gemini-pro-orchestrator-g1-pro*", canonical: "gemini-4-argon"},
+	{pattern: "gemini-pro-orchestrator", canonical: "gemini-4-carbon"},
 	{pattern: "gemini-4.0-argon*", canonical: "gemini-4-argon"},
+	{pattern: "gemini-4-argon*", canonical: "gemini-4-argon"},
 	{pattern: "gemini-4.0-hydrogen*", canonical: "gemini-4-hydrogen"},
+	{pattern: "gemini-4-hydrogen*", canonical: "gemini-4-hydrogen"},
+	{pattern: "gemini-flash-worker-agy*", canonical: "gemini-4-hydrogen"},
 	{pattern: "gemini-4.0-helium*", canonical: "gemini-helium"},
 	{pattern: "gemini-4-helium*", canonical: "gemini-helium"},
+	{pattern: "gemini-helium*", canonical: "gemini-helium"},
 
 	// DeepSeek V4.1 provider spelling aliases (e.g. Fireworks `deepseek-v4p1-flash-1214`)
 	{pattern: "deepseek-v4p1-flash-1214*", canonical: "deepseek-v4.1-flash-1214"},
@@ -435,6 +447,9 @@ func (a compiledAliasSet) resolveDisplay(raw string) string {
 }
 
 func applyBuiltinFamilyRules(cleaned string) string {
+	if m := reGeminiEffortSuffix.FindStringSubmatch(cleaned); m != nil {
+		cleaned = m[1]
+	}
 	for _, rule := range builtinAliasRules {
 		if !strings.Contains(rule.pattern, "*") && strings.EqualFold(rule.pattern, cleaned) {
 			return rule.canonical
