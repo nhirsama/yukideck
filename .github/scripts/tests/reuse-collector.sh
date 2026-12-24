@@ -39,7 +39,7 @@ git switch -q main
 sed -i -e 's/Run Backend Tests/Test backend/' -e 's/needs: \[validate, prepare_collector\]/needs: validate/' "$workflow"
 git commit -qam release && git tag "$GITHUB_REF_NAME" && git tag v1.2.0-rc.1
 
-for platform in linux-amd64 macos-arm64 windows-amd64.exe; do
+for platform in linux-amd64 windows-amd64.exe; do
   echo "$platform" > "$ASSETS/yukideck-collector-$platform"
 done
 (cd "$ASSETS" && sha256sum yukideck-collector-* | sort > SHA256SUMS.txt)
@@ -79,7 +79,7 @@ probe                                     # missing manifest
 head -1 "$tmp/sums" > "$ASSETS/SHA256SUMS.txt"
 probe                                     # valid checksum for only one platform
 cp "$tmp/sums" "$ASSETS/SHA256SUMS.txt"
-echo corrupt >> "$ASSETS/yukideck-collector-macos-arm64"
+echo corrupt >> "$ASSETS/yukideck-collector-windows-amd64.exe"
 probe                                     # checksum mismatch
 mv "$ASSETS/yukideck-collector-linux-amd64" "$tmp/missing"
 probe                                     # missing binary
