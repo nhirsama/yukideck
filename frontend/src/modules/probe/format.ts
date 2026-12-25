@@ -47,7 +47,7 @@ export function formatPercent(used: number, total: number): number {
 
 export function formatLocationLabel(loc: NodeLocation): string {
   if (loc.region) return loc.region;
-  if (loc.is_lan) return '内网';
+  if (loc.is_lan) return '局域网';
   return '未知地区';
 }
 
@@ -61,6 +61,8 @@ export function formatDiskKind(kind: string): string {
       return 'HDD';
     case 'virtio':
       return 'VirtIO';
+    case 'flash':
+      return 'Flash';
     default:
       return 'Disk';
   }

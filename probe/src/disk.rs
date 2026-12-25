@@ -95,16 +95,25 @@ pub fn collect_disks() -> ReportDisk {
     // Resolve device-mapper / mdraid virtual block devices (dm-*, md*) back to underlying physical disks.
     resolve_slaves_mapping(&mut dev_to_disk_idx, &mut majmin_to_disk_idx);
 
+    // Aggregate onboard hardware NAND/NOR flash chips from /sys/class/mtd (embedded/router boards).
+    let first_flash_idx = append_mtd_flash_disks(&mut disks);
+
     // Parse /proc/self/mountinfo and deduplicate filesystems by (canonical source device, superblock major:minor).
     let mut total_bytes: u64 = 0;
     let mut used_bytes: u64 = 0;
     let mut seen_fs: HashSet<String> = HashSet::new();
+    let mut has_dev_mount = false;
 
     if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+        let mut parsed_entries: Vec<MountInfoEntry> = Vec::new();
         for line in mountinfo.lines() {
-            let Some(entry) = parse_mountinfo_line(line) else {
-                continue;
-            };
+            if let Some(entry) = parse_mountinfo_line(line) {
+                parsed_entries.push(entry);
+            }
+        }
+
+        // Pass 1: standard block-device mounts (/dev/*)
+        for entry in &parsed_entries {
             if is_ignored_fstype(&entry.fstype) {
                 continue;
             }
@@ -145,9 +154,39 @@ pub fn collect_disks() -> ReportDisk {
                 if fs_total == 0 {
                     continue;
                 }
+                has_dev_mount = true;
                 total_bytes = total_bytes.saturating_add(fs_total);
                 used_bytes = used_bytes.saturating_add(fs_used);
                 if let Some(idx) = disk_idx {
+                    disks[idx].fs_total_bytes = disks[idx].fs_total_bytes.saturating_add(fs_total);
+                    disks[idx].fs_used_bytes = disks[idx].fs_used_bytes.saturating_add(fs_used);
+                }
+            }
+        }
+
+        // Pass 2: writable MTD/UBI flash filesystems (ubifs/jffs2/yaffs, or root/overlay on flash-only boards).
+        for entry in &parsed_entries {
+            let is_direct_flash_fs = is_writable_flash_fstype(&entry.fstype);
+            let is_flash_overlay = first_flash_idx.is_some()
+                && !has_dev_mount
+                && entry.fstype == "overlay"
+                && (entry.mount_point == "/" || entry.mount_point == "/overlay");
+            if !is_direct_flash_fs && !is_flash_overlay {
+                continue;
+            }
+
+            let dedup_key = format!("flash|{}|{}", entry.fstype, entry.maj_min);
+            if !seen_fs.insert(dedup_key) {
+                continue;
+            }
+
+            if let Some((fs_total, fs_used)) = statvfs_usage(&entry.mount_point) {
+                if fs_total == 0 {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(fs_total);
+                used_bytes = used_bytes.saturating_add(fs_used);
+                if let Some(idx) = first_flash_idx {
                     disks[idx].fs_total_bytes = disks[idx].fs_total_bytes.saturating_add(fs_total);
                     disks[idx].fs_used_bytes = disks[idx].fs_used_bytes.saturating_add(fs_used);
                 }
@@ -160,6 +199,101 @@ pub fn collect_disks() -> ReportDisk {
         used_bytes,
         physical_disks: disks,
     }
+}
+
+fn append_mtd_flash_disks(disks: &mut Vec<PhysicalDisk>) -> Option<usize> {
+    let entries = fs::read_dir("/sys/class/mtd").ok()?;
+    let mut raw_parts: Vec<(String, String, u64)> = Vec::new();
+
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        // Only match primary mtdN entries (skip mtdNro read-only aliases).
+        let Some(suffix) = name.strip_prefix("mtd") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let mtd_type = read_trimmed(&dir.join("type"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let Some(flash_family) = classify_mtd_hardware_type(&mtd_type) else {
+            continue;
+        };
+        let size = read_u64(&dir.join("size")).unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        let parent_key = fs::canonicalize(dir.join("device"))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| flash_family.to_string());
+        raw_parts.push((parent_key, flash_family.to_string(), size));
+    }
+
+    if raw_parts.is_empty() {
+        return None;
+    }
+
+    let grouped = aggregate_mtd_chips(&raw_parts);
+    let first_idx = disks.len();
+    for disk in grouped {
+        disks.push(disk);
+    }
+    Some(first_idx)
+}
+
+pub(crate) fn classify_mtd_hardware_type(mtd_type: &str) -> Option<&'static str> {
+    match mtd_type {
+        "nand" | "mlc-nand" => Some("nand"),
+        "nor" | "dataflash" => Some("nor"),
+        _ => None, // Skip logical UBI volumes ("ubi"), RAM/ROM stubs, etc.
+    }
+}
+
+pub(crate) fn aggregate_mtd_chips(parts: &[(String, String, u64)]) -> Vec<PhysicalDisk> {
+    let mut by_parent: HashMap<String, (String, u64)> = HashMap::new();
+    for (parent, family, size) in parts {
+        let entry = by_parent
+            .entry(parent.clone())
+            .or_insert_with(|| (family.clone(), 0));
+        entry.1 = entry.1.saturating_add(*size);
+    }
+
+    let mut keys: Vec<String> = by_parent.keys().cloned().collect();
+    keys.sort();
+
+    let mut family_counts: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (family, total_bytes) = &by_parent[&key];
+        let idx = family_counts.entry(family.clone()).or_insert(0);
+        let dev_name = format!("{family}{idx}");
+        *idx += 1;
+        let model = match family.as_str() {
+            "nand" => "NAND Flash",
+            "nor" => "NOR Flash",
+            _ => "Flash",
+        };
+        out.push(PhysicalDisk {
+            device: dev_name,
+            model: model.to_string(),
+            kind: "flash".to_string(),
+            physical_bytes: *total_bytes,
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+            temp_c: None,
+        });
+    }
+    out
+}
+
+fn is_writable_flash_fstype(fs: &str) -> bool {
+    matches!(fs, "ubifs" | "jffs2" | "yaffs" | "yaffs2")
 }
 
 fn resolve_slaves_mapping(
@@ -209,6 +343,7 @@ fn is_ignored_block_name(name: &str) -> bool {
         || name.starts_with("zram")
         || name.starts_with("dm-")
         || name.starts_with("md")
+        || name.starts_with("mtdblock")
         || name.starts_with("sr")
         || name.starts_with("fd")
         || name.starts_with("nbd")
@@ -397,5 +532,23 @@ mod tests {
         assert_eq!(m.mount_point, "/home");
         assert_eq!(m.fstype, "btrfs");
         assert_eq!(m.source, "/dev/nvme1n1p2");
+    }
+
+    #[test]
+    fn aggregates_mtd_partitions_into_single_flash_chip() {
+        assert_eq!(classify_mtd_hardware_type("nand"), Some("nand"));
+        assert_eq!(classify_mtd_hardware_type("nor"), Some("nor"));
+        assert_eq!(classify_mtd_hardware_type("ubi"), None);
+
+        let parts = vec![
+            ("/sys/devices/platform/soc/79b0000.qpic-nand".to_string(), "nand".to_string(), 37_748_736),
+            ("/sys/devices/platform/soc/79b0000.qpic-nand".to_string(), "nand".to_string(), 32_505_856),
+        ];
+        let chips = aggregate_mtd_chips(&parts);
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].device, "nand0");
+        assert_eq!(chips[0].model, "NAND Flash");
+        assert_eq!(chips[0].kind, "flash");
+        assert_eq!(chips[0].physical_bytes, 70_254_592);
     }
 }

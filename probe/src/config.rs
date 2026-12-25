@@ -3,10 +3,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-pub const PROBE_VERSION: &str = match option_env!("YUKIDECK_PROBE_VERSION") {
-    Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+pub const PROBE_VERSION: &str = env!("PROBE_BUILD_VERSION");
 
 #[derive(Debug, Clone)]
 pub struct ProbeConfig {

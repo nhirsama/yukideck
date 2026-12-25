@@ -281,7 +281,7 @@ export default function ProbePage() {
                       </span>
                       <h2 className="truncate text-sm font-semibold text-zinc-800">{node.name}</h2>
                       {flagCode === 'LAN' && (
-                        <span className="text-[11px] text-zinc-400 shrink-0">内网</span>
+                        <span className="text-[11px] text-zinc-400 shrink-0">局域网</span>
                       )}
                     </div>
 

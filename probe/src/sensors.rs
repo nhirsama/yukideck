@@ -129,27 +129,41 @@ impl SensorSampler {
         // Fallback thermal_zone if hwmon yielded zero temperatures
         if temps.is_empty() {
             if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
-                for e in entries.filter_map(|e| e.ok()) {
-                    let fname = e.file_name().to_string_lossy().to_string();
-                    if !fname.starts_with("thermal_zone") {
-                        continue;
-                    }
-                    let Some(raw) = read_trimmed(&e.path().join("temp")) else {
+                let mut zones: Vec<(String, PathBuf)> = entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let fname = e.file_name().into_string().ok()?;
+                        if fname.starts_with("thermal_zone") {
+                            Some((fname, e.path()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                zones.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let mut matched_soc_temp: Option<f64> = None;
+                let mut fallback_max_temp: Option<f64> = None;
+
+                for (fname, path) in zones {
+                    let Some(raw) = read_trimmed(&path.join("temp")) else {
                         continue;
                     };
-                    let Ok(milli) = raw.parse::<f64>() else {
+                    let Some(c) = parse_thermal_zone_temp(&raw) else {
                         continue;
                     };
-                    let c = round1(milli / 1000.0);
-                    if !(-50.0..200.0).contains(&c) {
-                        continue;
-                    }
-                    let ztype = read_trimmed(&e.path().join("type")).unwrap_or_else(|| fname.clone());
-                    if cpu_temp_c.is_none()
-                        && (ztype.contains("cpu") || ztype.contains("pkg") || ztype.contains("x86_pkg"))
+                    let ztype = read_trimmed(&path.join("type")).unwrap_or_else(|| fname.clone());
+                    let ztype_low = ztype.to_ascii_lowercase();
+                    if ztype_low.contains("cpu")
+                        || ztype_low.contains("pkg")
+                        || ztype_low.contains("x86_pkg")
+                        || ztype_low.contains("tsens")
+                        || ztype_low.contains("soc")
                     {
-                        cpu_temp_c = Some(c);
+                        matched_soc_temp = Some(matched_soc_temp.map_or(c, |prev| prev.max(c)));
                     }
+                    fallback_max_temp = Some(fallback_max_temp.map_or(c, |prev| prev.max(c)));
+
                     if temps.len() < 32 {
                         temps.push(SensorTempReading {
                             key: sanitize_key(&ztype),
@@ -157,6 +171,10 @@ impl SensorSampler {
                             value_c: c,
                         });
                     }
+                }
+
+                if cpu_temp_c.is_none() {
+                    cpu_temp_c = matched_soc_temp.or(fallback_max_temp);
                 }
             }
         }
@@ -362,10 +380,38 @@ fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+pub(crate) fn parse_thermal_zone_temp(raw: &str) -> Option<f64> {
+    let val = raw.trim().parse::<f64>().ok()?;
+    let c = if val.abs() > 1000.0 {
+        val / 1000.0
+    } else {
+        val
+    };
+    let c = round1(c);
+    if (-50.0..200.0).contains(&c) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thermal_zone_parser_handles_millidegrees_and_whole_degrees() {
+        assert_eq!(parse_thermal_zone_temp("55000"), Some(55.0));
+        assert_eq!(parse_thermal_zone_temp("55"), Some(55.0));
+        assert_eq!(parse_thermal_zone_temp("56.4"), Some(56.4));
+        assert_eq!(parse_thermal_zone_temp("999000"), None);
+    }
 }

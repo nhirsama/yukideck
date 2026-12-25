@@ -121,7 +121,7 @@ export function formatRegionWithoutCountry(loc: NodeLocation): string {
   const raw = (loc.region || '').trim();
   const code = resolveFlagCode(loc);
   if (code === 'LAN') {
-    return raw || '内网';
+    return raw || '局域网';
   }
   if (!code) {
     return raw || '未知地区';
@@ -154,7 +154,7 @@ export function FlagIcon({
   const code = resolveFlagCode(location);
 
   if (code === 'LAN') {
-    return <Network className="h-3.5 w-3.5 shrink-0 text-sky-500" aria-label="内网" />;
+    return <Network className="h-3.5 w-3.5 shrink-0 text-sky-500" aria-label="局域网" />;
   }
 
   const svgProps = {

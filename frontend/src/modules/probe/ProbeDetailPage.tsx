@@ -752,7 +752,9 @@ export default function ProbeDetailPage() {
               {node.online
                 ? `在线 · 已连续运行 ${formatUptime(node.uptime_seconds)}`
                 : `离线 · 最近上报于 ${formatRelativeSeen(node.last_seen_at)}`}
-              {node.agent_version ? ` · Agent v${node.agent_version}` : ''}
+              {node.agent_version
+                ? ` · Agent ${/^[0-9]/.test(node.agent_version) ? `v${node.agent_version}` : node.agent_version}`
+                : ''}
             </p>
           </div>
         </div>
@@ -1015,7 +1017,7 @@ export default function ProbeDetailPage() {
 
               {!node.location.has_ipv4 && !node.location.has_ipv6 && (
                 <div className="text-zinc-400">
-                  {node.location.is_lan ? '内网直连节点（无公网出口 IP）' : '尚未探测到公网 IP'}
+                  {node.location.is_lan ? '局域网节点（未探测到公网出口 IP）' : '尚未探测到公网 IP'}
                 </div>
               )}
             </div>

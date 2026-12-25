@@ -202,7 +202,8 @@ impl EndpointProber {
             let shared = Arc::clone(&state);
             thread::spawn(move || loop {
                 let v4 = probe_public_ip(false);
-                let v6 = probe_public_ip(true);
+                let v6 = probe_public_ip(true).or_else(read_local_global_ipv6);
+                let has_any = v4.is_some() || v6.is_some();
                 let new_ep = ReportEndpoints {
                     public_ipv4: v4,
                     public_ipv6: v6,
@@ -213,7 +214,8 @@ impl EndpointProber {
                         guard.version += 1;
                     }
                 }
-                thread::sleep(Duration::from_secs(6 * 3600));
+                let wait_secs = if has_any { 6 * 3600 } else { 60 };
+                thread::sleep(Duration::from_secs(wait_secs));
             });
         }
         Self { state }
@@ -235,21 +237,24 @@ pub fn probe_endpoints_once(disabled: bool) -> ReportEndpoints {
     }
     ReportEndpoints {
         public_ipv4: probe_public_ip(false),
-        public_ipv6: probe_public_ip(true),
+        public_ipv6: probe_public_ip(true).or_else(read_local_global_ipv6),
     }
 }
 
 fn probe_public_ip(want_v6: bool) -> Option<String> {
     let urls: &[&str] = if want_v6 {
         &[
-            "https://6.ipw.cn",
-            "https://api6.ipify.org",
+            "https://api-ipv6.ip.sb/ip",
+            "https://v6.ident.me",
+            "https://ipv6.icanhazip.com",
             "https://[2606:4700:4700::1111]/cdn-cgi/trace",
         ]
     } else {
         &[
-            "https://4.ipw.cn",
-            "https://api.ipify.org",
+            "https://api-ipv4.ip.sb/ip",
+            "https://ip.3322.net",
+            "https://v4.ident.me",
+            "https://ipv4.icanhazip.com",
             "https://1.1.1.1/cdn-cgi/trace",
         ]
     };
@@ -282,6 +287,50 @@ fn probe_public_ip(want_v6: bool) -> Option<String> {
         }
     }
     let _ = TcpStream::connect_timeout; // keep std::net import explicit if needed
+    None
+}
+
+/// Reads the first global unicast IPv6 address (2000::/3) directly from Linux `/proc/net/if_inet6`.
+/// Useful as a zero-network fallback on dual-stack routers/servers when external IPv6 echo probes fail.
+fn read_local_global_ipv6() -> Option<String> {
+    let content = fs::read_to_string("/proc/net/if_inet6").ok()?;
+    parse_global_ipv6_from_proc(&content)
+}
+
+pub(crate) fn parse_global_ipv6_from_proc(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let hex = cols[0];
+        let scope = cols[3];
+        let iface = cols[5];
+        // scope "00" = global scope; skip loopback and virtual tunnel/container interfaces
+        if hex.len() != 32 || scope != "00" || is_excluded_virtual_nic_name(iface) {
+            continue;
+        }
+        let mut bytes = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                Ok(b) => bytes[i] = b,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        // Global Unicast IPv6 is 2000::/3 (top 3 bits == 001 -> first byte in 0x20..=0x3f)
+        if (bytes[0] & 0xe0) != 0x20 {
+            continue;
+        }
+        let addr = std::net::Ipv6Addr::from(bytes);
+        return Some(addr.to_string());
+    }
     None
 }
 
