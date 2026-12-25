@@ -23,64 +23,82 @@ type ApiKey struct {
 }
 
 type ProbeMetricHourly struct {
-	UserID          int64
-	NodeID          string
-	BucketAt        time.Time
-	SampleCount     int32
-	CpuPctAvg       float32
-	CpuPctMax       float32
-	Load1Avg        float32
-	Load1Max        float32
-	Load5Avg        float32
-	Load15Avg       float32
-	MemUsedAvg      int64
-	MemUsedMax      int64
-	MemTotalBytes   int64
-	DiskUsedAvg     int64
-	DiskUsedMax     int64
-	DiskTotalBytes  int64
-	NetRxBpsAvg     int64
-	NetRxBpsMax     int64
-	NetTxBpsAvg     int64
-	NetTxBpsMax     int64
-	NetRxBytesDelta int64
-	NetTxBytesDelta int64
-	TempCAvg        *float32
-	TempCMax        *float32
-	PowerWAvg       *float32
-	PowerWMax       *float32
-	Sensors         []byte
-	NetRxBpsP95     int64
-	NetTxBpsP95     int64
+	UserID              int64
+	NodeID              string
+	BucketAt            time.Time
+	SampleCount         int32
+	CpuPctAvg           float32
+	CpuPctMax           float32
+	Load1Avg            float32
+	Load1Max            float32
+	Load5Avg            float32
+	Load15Avg           float32
+	MemUsedAvg          int64
+	MemUsedMax          int64
+	MemTotalBytes       int64
+	DiskUsedAvg         int64
+	DiskUsedMax         int64
+	DiskTotalBytes      int64
+	NetRxBpsAvg         int64
+	NetRxBpsMax         int64
+	NetTxBpsAvg         int64
+	NetTxBpsMax         int64
+	NetRxBytesDelta     int64
+	NetTxBytesDelta     int64
+	TempCAvg            *float32
+	TempCMax            *float32
+	PowerWAvg           *float32
+	PowerWMax           *float32
+	Sensors             []byte
+	NetRxBpsP95         int64
+	NetTxBpsP95         int64
+	DiskReadBpsAvg      int64
+	DiskReadBpsP95      int64
+	DiskReadBpsMax      int64
+	DiskWriteBpsAvg     int64
+	DiskWriteBpsP95     int64
+	DiskWriteBpsMax     int64
+	DiskReadBytesDelta  int64
+	DiskWriteBytesDelta int64
+	Disks               []byte
 }
 
 type ProbeMetricSample struct {
-	UserID          int64
-	NodeID          string
-	BucketAt        time.Time
-	SampleCount     int16
-	CpuPctAvg       float32
-	CpuPctMax       float32
-	Load1           float32
-	Load5           float32
-	Load15          float32
-	MemUsedBytes    int64
-	MemTotalBytes   int64
-	DiskUsedBytes   int64
-	DiskTotalBytes  int64
-	NetRxBpsAvg     int64
-	NetRxBpsMax     int64
-	NetTxBpsAvg     int64
-	NetTxBpsMax     int64
-	NetRxBytesDelta int64
-	NetTxBytesDelta int64
-	TempCAvg        *float32
-	TempCMax        *float32
-	PowerWAvg       *float32
-	PowerWMax       *float32
-	Sensors         []byte
-	NetRxBpsP95     int64
-	NetTxBpsP95     int64
+	UserID              int64
+	NodeID              string
+	BucketAt            time.Time
+	SampleCount         int16
+	CpuPctAvg           float32
+	CpuPctMax           float32
+	Load1               float32
+	Load5               float32
+	Load15              float32
+	MemUsedBytes        int64
+	MemTotalBytes       int64
+	DiskUsedBytes       int64
+	DiskTotalBytes      int64
+	NetRxBpsAvg         int64
+	NetRxBpsMax         int64
+	NetTxBpsAvg         int64
+	NetTxBpsMax         int64
+	NetRxBytesDelta     int64
+	NetTxBytesDelta     int64
+	TempCAvg            *float32
+	TempCMax            *float32
+	PowerWAvg           *float32
+	PowerWMax           *float32
+	Sensors             []byte
+	NetRxBpsP95         int64
+	NetTxBpsP95         int64
+	DiskReadBpsAvg      int64
+	DiskReadBpsP95      int64
+	DiskReadBpsMax      int64
+	DiskWriteBpsAvg     int64
+	DiskWriteBpsP95     int64
+	DiskWriteBpsMax     int64
+	DiskReadBytesDelta  int64
+	DiskWriteBytesDelta int64
+	Disks               []byte
 }
 
 type ProbeNode struct {
@@ -121,6 +139,7 @@ type ProbeNode struct {
 	LastSeenAt      *time.Time
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	HasDiskIo       bool
 }
 
 type User struct {

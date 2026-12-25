@@ -7,7 +7,7 @@ mod system;
 
 use client::{ProbeClient, ReportPayload, SendOutcome};
 use config::{ProbeConfig, PROBE_VERSION};
-use disk::collect_disks;
+use disk::{collect_disks, DiskIoSampler};
 use network::{probe_endpoints_once, EndpointProber, NetworkSampler};
 use sensors::SensorSampler;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,10 +42,18 @@ fn main() {
     let mut cpu_sampler = CpuSampler::new();
     let mut net_sampler = NetworkSampler::new(&cfg.ifaces);
     let mut sensor_sampler = SensorSampler::new();
+    let mut cached_disk = collect_disks();
+    let mut disk_io_sampler = DiskIoSampler::new(&cached_disk.physical_disks);
 
     if cfg.dry_run || cfg.once {
-        // Brief 500ms warm-up so CPU%, network bps, and RAPL delta have real non-zero intervals.
+        // Brief 500ms warm-up so CPU%, network/disk bps, and RAPL delta have real non-zero intervals.
         thread::sleep(Duration::from_millis(500));
+        let mut disk_snap = collect_disks();
+        let io = disk_io_sampler.sample(&disk_snap.physical_disks);
+        disk_snap.read_bps = io.read_bps;
+        disk_snap.write_bps = io.write_bps;
+        disk_snap.read_bytes_delta = io.read_bytes_delta;
+        disk_snap.write_bytes_delta = io.write_bytes_delta;
         let payload = ReportPayload {
             agent_version: PROBE_VERSION,
             uptime_seconds: read_uptime_seconds(),
@@ -53,7 +61,7 @@ fn main() {
             endpoints: Some(probe_endpoints_once(cfg.disable_ip_probe)),
             cpu: cpu_sampler.sample(),
             memory: read_physical_memory(),
-            disk: collect_disks(),
+            disk: disk_snap,
             network: net_sampler.sample(),
             sensors: sensor_sampler.sample(),
         };
@@ -80,8 +88,7 @@ fn main() {
     let interval = Duration::from_secs(cfg.interval_secs);
 
     let mut last_system_sent: Option<Instant> = None;
-    let mut last_disk_collected: Option<Instant> = None;
-    let mut cached_disk = collect_disks();
+    let mut last_disk_collected: Option<Instant> = Some(Instant::now());
     let mut last_ep_version: u64 = 0;
     let mut consecutive_errors: u32 = 0;
 
@@ -118,6 +125,13 @@ fn main() {
             None
         };
 
+        let io = disk_io_sampler.sample(&cached_disk.physical_disks);
+        let mut disk_payload = cached_disk.clone();
+        disk_payload.read_bps = io.read_bps;
+        disk_payload.write_bps = io.write_bps;
+        disk_payload.read_bytes_delta = io.read_bytes_delta;
+        disk_payload.write_bytes_delta = io.write_bytes_delta;
+
         let payload = ReportPayload {
             agent_version: PROBE_VERSION,
             uptime_seconds: read_uptime_seconds(),
@@ -125,7 +139,7 @@ fn main() {
             endpoints,
             cpu: cpu_sampler.sample(),
             memory: read_physical_memory(),
-            disk: cached_disk.clone(),
+            disk: disk_payload,
             network: net_sampler.sample(),
             sensors: sensor_sampler.sample(),
         };

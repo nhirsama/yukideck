@@ -21,23 +21,28 @@ type nodeKey struct {
 }
 
 type rawPoint struct {
-	TS              time.Time
-	CPUUsagePct     float64
-	Load1           float64
-	Load5           float64
-	Load15          float64
-	MemUsedBytes    int64
-	MemTotalBytes   int64
-	DiskUsedBytes   int64
-	DiskTotalBytes  int64
-	RxBps           int64
-	TxBps           int64
-	RxBytesDelta    int64
-	TxBytesDelta    int64
-	CPUTempC        *float64
-	PowerTotalW     *float64
-	Temps           map[string]float64
-	Powers          map[string]float64
+	TS                  time.Time
+	CPUUsagePct         float64
+	Load1               float64
+	Load5               float64
+	Load15              float64
+	MemUsedBytes        int64
+	MemTotalBytes       int64
+	DiskUsedBytes       int64
+	DiskTotalBytes      int64
+	DiskReadBps         int64
+	DiskWriteBps        int64
+	DiskReadBytesDelta  int64
+	DiskWriteBytesDelta int64
+	RxBps               int64
+	TxBps               int64
+	RxBytesDelta        int64
+	TxBytesDelta        int64
+	CPUTempC            *float64
+	PowerTotalW         *float64
+	Temps               map[string]float64
+	Powers              map[string]float64
+	Disks               map[string]DiskUsageSnapshot
 }
 
 type ringBuffer struct {
@@ -84,35 +89,44 @@ type sensorSum struct {
 }
 
 type minuteBucket struct {
-	UserID          int64
-	NodeID          string
-	BucketAt        time.Time
-	SampleCount     int
-	CPUPctSum       float64
-	CPUPctMax       float64
-	Load1           float64
-	Load5           float64
-	Load15          float64
-	MemUsedSum      int64
-	MemTotalBytes   int64
-	DiskUsedBytes   int64
-	DiskTotalBytes  int64
-	NetRxBpsSum     int64
-	NetRxBpsMax     int64
-	NetRxBpsSamples []int64
-	NetTxBpsSum     int64
-	NetTxBpsMax     int64
-	NetTxBpsSamples []int64
-	NetRxBytesDelta int64
-	NetTxBytesDelta int64
-	TempSum         float64
-	TempMax         float64
-	TempCount       int
-	PowerSum        float64
-	PowerMax        float64
-	PowerCount      int
-	TempSensors     map[string]*sensorSum
-	PowerSensors    map[string]*sensorSum
+	UserID              int64
+	NodeID              string
+	BucketAt            time.Time
+	SampleCount         int
+	CPUPctSum           float64
+	CPUPctMax           float64
+	Load1               float64
+	Load5               float64
+	Load15              float64
+	MemUsedSum          int64
+	MemTotalBytes       int64
+	DiskUsedBytes       int64
+	DiskTotalBytes      int64
+	DiskReadBpsSum      int64
+	DiskReadBpsMax      int64
+	DiskReadBpsSamples  []int64
+	DiskWriteBpsSum     int64
+	DiskWriteBpsMax     int64
+	DiskWriteBpsSamples []int64
+	DiskReadBytesDelta  int64
+	DiskWriteBytesDelta int64
+	NetRxBpsSum         int64
+	NetRxBpsMax         int64
+	NetRxBpsSamples     []int64
+	NetTxBpsSum         int64
+	NetTxBpsMax         int64
+	NetTxBpsSamples     []int64
+	NetRxBytesDelta     int64
+	NetTxBytesDelta     int64
+	TempSum             float64
+	TempMax             float64
+	TempCount           int
+	PowerSum            float64
+	PowerMax            float64
+	PowerCount          int
+	TempSensors         map[string]*sensorSum
+	PowerSensors        map[string]*sensorSum
+	Disks               map[string]DiskUsageSnapshot
 }
 
 func newMinuteBucket(userID int64, nodeID string, bucketAt time.Time) *minuteBucket {
@@ -136,6 +150,26 @@ func (b *minuteBucket) add(p rawPoint) {
 	b.MemTotalBytes = p.MemTotalBytes
 	b.DiskUsedBytes = p.DiskUsedBytes
 	b.DiskTotalBytes = p.DiskTotalBytes
+	if len(p.Disks) > 0 {
+		b.Disks = cloneDiskMap(p.Disks)
+	}
+
+	b.DiskReadBpsSum += p.DiskReadBps
+	if b.SampleCount == 1 || p.DiskReadBps > b.DiskReadBpsMax {
+		b.DiskReadBpsMax = p.DiskReadBps
+	}
+	if len(b.DiskReadBpsSamples) < 120 {
+		b.DiskReadBpsSamples = append(b.DiskReadBpsSamples, p.DiskReadBps)
+	}
+	b.DiskWriteBpsSum += p.DiskWriteBps
+	if b.SampleCount == 1 || p.DiskWriteBps > b.DiskWriteBpsMax {
+		b.DiskWriteBpsMax = p.DiskWriteBps
+	}
+	if len(b.DiskWriteBpsSamples) < 120 {
+		b.DiskWriteBpsSamples = append(b.DiskWriteBpsSamples, p.DiskWriteBps)
+	}
+	b.DiskReadBytesDelta += p.DiskReadBytesDelta
+	b.DiskWriteBytesDelta += p.DiskWriteBytesDelta
 
 	b.NetRxBpsSum += p.RxBps
 	if b.SampleCount == 1 || p.RxBps > b.NetRxBpsMax {
@@ -206,27 +240,36 @@ func (b *minuteBucket) toRecord() MetricSampleRecord {
 		n = 1
 	}
 	rec := MetricSampleRecord{
-		UserID:          b.UserID,
-		NodeID:          b.NodeID,
-		BucketAt:        b.BucketAt,
-		SampleCount:     int16(minInt(n, 32767)),
-		CPUPctAvg:       float32(b.CPUPctSum / float64(n)),
-		CPUPctMax:       float32(b.CPUPctMax),
-		Load1:           float32(b.Load1),
-		Load5:           float32(b.Load5),
-		Load15:          float32(b.Load15),
-		MemUsedBytes:    b.MemUsedSum / int64(n),
-		MemTotalBytes:   b.MemTotalBytes,
-		DiskUsedBytes:   b.DiskUsedBytes,
-		DiskTotalBytes:  b.DiskTotalBytes,
-		NetRxBpsAvg:     b.NetRxBpsSum / int64(n),
-		NetRxBpsP95:     percentile95Int64(b.NetRxBpsSamples),
-		NetRxBpsMax:     b.NetRxBpsMax,
-		NetTxBpsAvg:     b.NetTxBpsSum / int64(n),
-		NetTxBpsP95:     percentile95Int64(b.NetTxBpsSamples),
-		NetTxBpsMax:     b.NetTxBpsMax,
-		NetRxBytesDelta: b.NetRxBytesDelta,
-		NetTxBytesDelta: b.NetTxBytesDelta,
+		UserID:              b.UserID,
+		NodeID:              b.NodeID,
+		BucketAt:            b.BucketAt,
+		SampleCount:         int16(minInt(n, 32767)),
+		CPUPctAvg:           float32(b.CPUPctSum / float64(n)),
+		CPUPctMax:           float32(b.CPUPctMax),
+		Load1:               float32(b.Load1),
+		Load5:               float32(b.Load5),
+		Load15:              float32(b.Load15),
+		MemUsedBytes:        b.MemUsedSum / int64(n),
+		MemTotalBytes:       b.MemTotalBytes,
+		DiskUsedBytes:       b.DiskUsedBytes,
+		DiskTotalBytes:      b.DiskTotalBytes,
+		DiskReadBpsAvg:      b.DiskReadBpsSum / int64(n),
+		DiskReadBpsP95:      percentile95Int64(b.DiskReadBpsSamples),
+		DiskReadBpsMax:      b.DiskReadBpsMax,
+		DiskWriteBpsAvg:     b.DiskWriteBpsSum / int64(n),
+		DiskWriteBpsP95:     percentile95Int64(b.DiskWriteBpsSamples),
+		DiskWriteBpsMax:     b.DiskWriteBpsMax,
+		DiskReadBytesDelta:  b.DiskReadBytesDelta,
+		DiskWriteBytesDelta: b.DiskWriteBytesDelta,
+		NetRxBpsAvg:         b.NetRxBpsSum / int64(n),
+		NetRxBpsP95:         percentile95Int64(b.NetRxBpsSamples),
+		NetRxBpsMax:         b.NetRxBpsMax,
+		NetTxBpsAvg:         b.NetTxBpsSum / int64(n),
+		NetTxBpsP95:         percentile95Int64(b.NetTxBpsSamples),
+		NetTxBpsMax:         b.NetTxBpsMax,
+		NetRxBytesDelta:     b.NetRxBytesDelta,
+		NetTxBytesDelta:     b.NetTxBytesDelta,
+		Disks:               cloneDiskMap(b.Disks),
 	}
 	if b.TempCount > 0 {
 		avg := float32(b.TempSum / float64(b.TempCount))
@@ -270,6 +313,8 @@ type nodeRuntime struct {
 	MemTotalBytes int64
 	DiskUsedBytes int64
 	DiskTotal     int64
+	DiskReadBps   int64
+	DiskWriteBps  int64
 	PhysicalDisks []PhysicalDisk
 	RxBps         int64
 	TxBps         int64
@@ -284,6 +329,7 @@ type nodeRuntime struct {
 
 	HasTempSensor  bool
 	HasPowerSensor bool
+	HasDiskIO      bool
 	LastSeenAt     time.Time
 
 	Ring   *ringBuffer
@@ -304,6 +350,7 @@ type FlushNodeState struct {
 	TotalTxBytes    int64
 	HasTempSensor   bool
 	HasPowerSensor  bool
+	HasDiskIO       bool
 	LastSeenAt      time.Time
 }
 
@@ -449,6 +496,7 @@ func (h *Hub) ApplyReport(
 			rt.TrafficResetAt = dbNode.TrafficResetAt
 			rt.HasTempSensor = dbNode.HasTempSensor
 			rt.HasPowerSensor = dbNode.HasPowerSensor
+			rt.HasDiskIO = dbNode.HasDiskIO
 			rt.PhysicalDisks = dbNode.PhysicalDisks
 		}
 		h.nodes[key] = rt
@@ -515,6 +563,13 @@ func (h *Hub) ApplyReport(
 	if disks != nil {
 		rt.PhysicalDisks = disks
 	}
+	rt.DiskReadBps = clampNonNeg(req.Disk.ReadBps)
+	rt.DiskWriteBps = clampNonNeg(req.Disk.WriteBps)
+	diskReadDelta := clampNonNeg(req.Disk.ReadBytesDelta)
+	diskWriteDelta := clampNonNeg(req.Disk.WriteBytesDelta)
+	if rt.DiskReadBps > 0 || rt.DiskWriteBps > 0 || diskReadDelta > 0 || diskWriteDelta > 0 {
+		rt.HasDiskIO = true
+	}
 	rt.RxBps = clampNonNeg(req.Network.RxBps)
 	rt.TxBps = clampNonNeg(req.Network.TxBps)
 	rt.Sensors = sensors
@@ -564,23 +619,28 @@ func (h *Hub) ApplyReport(
 	rt.Dirty = true
 
 	pt := rawPoint{
-		TS:             now,
-		CPUUsagePct:    rt.CPUUsagePct,
-		Load1:          rt.Load1,
-		Load5:          rt.Load5,
-		Load15:         rt.Load15,
-		MemUsedBytes:   rt.MemUsedBytes,
-		MemTotalBytes:  rt.MemTotalBytes,
-		DiskUsedBytes:  rt.DiskUsedBytes,
-		DiskTotalBytes: rt.DiskTotal,
-		RxBps:          rt.RxBps,
-		TxBps:          rt.TxBps,
-		RxBytesDelta:   deltaRx,
-		TxBytesDelta:   deltaTx,
-		CPUTempC:       cpuTemp,
-		PowerTotalW:    powerTotal,
-		Temps:          tempMap,
-		Powers:         powerMap,
+		TS:                  now,
+		CPUUsagePct:         rt.CPUUsagePct,
+		Load1:               rt.Load1,
+		Load5:               rt.Load5,
+		Load15:              rt.Load15,
+		MemUsedBytes:        rt.MemUsedBytes,
+		MemTotalBytes:       rt.MemTotalBytes,
+		DiskUsedBytes:       rt.DiskUsedBytes,
+		DiskTotalBytes:      rt.DiskTotal,
+		DiskReadBps:         rt.DiskReadBps,
+		DiskWriteBps:        rt.DiskWriteBps,
+		DiskReadBytesDelta:  diskReadDelta,
+		DiskWriteBytesDelta: diskWriteDelta,
+		RxBps:               rt.RxBps,
+		TxBps:               rt.TxBps,
+		RxBytesDelta:        deltaRx,
+		TxBytesDelta:        deltaTx,
+		CPUTempC:            cpuTemp,
+		PowerTotalW:         powerTotal,
+		Temps:               tempMap,
+		Powers:              powerMap,
+		Disks:               buildDiskSnapshotMap(rt.PhysicalDisks),
 	}
 	if rt.Ring == nil {
 		rt.Ring = &ringBuffer{}
@@ -692,6 +752,7 @@ func (h *Hub) DrainFlushBatch(now time.Time, includeOpen bool) ([]FlushNodeState
 				TotalTxBytes:    rt.TotalTxBytes,
 				HasTempSensor:   rt.HasTempSensor,
 				HasPowerSensor:  rt.HasPowerSensor,
+				HasDiskIO:       rt.HasDiskIO,
 				LastSeenAt:      rt.LastSeenAt,
 			})
 			rt.Dirty = false

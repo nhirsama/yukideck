@@ -1,12 +1,19 @@
 import type { NodeLocation } from './api';
 
-export function formatBytes(bytes: number, decimals = 1): string {
+function adaptiveDecimals(unitIndex: number, val: number): number {
+  if (unitIndex === 0) return 0;
+  if (unitIndex === 1) return val < 10 ? 1 : 0;
+  if (unitIndex >= 4) return val < 100 ? 2 : 1;
+  return val < 10 ? 2 : 1;
+}
+
+export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const k = 1024;
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
   const val = bytes / Math.pow(k, i);
-  const d = i === 0 ? 0 : val >= 100 ? 0 : decimals;
+  const d = adaptiveDecimals(i, val);
   return `${val.toFixed(d)} ${units[i]}`;
 }
 
@@ -16,17 +23,23 @@ export function formatDiskBytes(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
   const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
   const val = bytes / Math.pow(k, i);
-  const d = i <= 1 ? 0 : val >= 100 ? 0 : 1;
+  const d = adaptiveDecimals(i, val);
   return `${val.toFixed(d)} ${units[i]}`;
+}
+
+export function formatSignedDiskBytes(deltaBytes: number): string {
+  if (!Number.isFinite(deltaBytes) || Math.abs(deltaBytes) < 1) return '0 B';
+  const sign = deltaBytes > 0 ? '+' : '-';
+  return `${sign}${formatDiskBytes(Math.abs(deltaBytes))}`;
 }
 
 export function formatBps(bps: number): string {
   if (!Number.isFinite(bps) || bps <= 0) return '0 B/s';
   const k = 1024;
-  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
   const i = Math.min(units.length - 1, Math.floor(Math.log(bps) / Math.log(k)));
   const val = bps / Math.pow(k, i);
-  const d = i === 0 ? 0 : val >= 100 ? 0 : 1;
+  const d = adaptiveDecimals(i, val);
   return `${val.toFixed(d)} ${units[i]}`;
 }
 

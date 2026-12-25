@@ -49,6 +49,7 @@ import {
   formatLocationLabel,
   formatPercent,
   formatRelativeSeen,
+  formatSignedDiskBytes,
   formatUptime,
 } from './format';
 import {
@@ -97,6 +98,9 @@ function computePresetDates(range: HistoryRange, tz: string): { start: string; e
 }
 
 const SENSOR_COLORS = ['#0ea5e9', '#f59e0b', '#10b981', '#8b5cf6', '#ef4444', '#ec4899', '#14b8a6'];
+const TEMP_COLORS = ['#f59e0b', '#ef4444', '#ec4899', '#f97316', '#eab308', '#d946ef'];
+const POWER_COLORS = ['#0284c7', '#6366f1', '#14b8a6', '#8b5cf6', '#0ea5e9', '#10b981'];
+const DISK_COLORS = ['#6366f1', '#10b981', '#0ea5e9', '#f59e0b', '#ec4899', '#14b8a6', '#8b5cf6'];
 const EMPTY_KEYS: string[] = [];
 
 function formatChartTick(iso: string, granularity: string, tz: string): string {
@@ -244,6 +248,82 @@ function buildTightSensorAxis(
   return buildNiceAxis(ceil, floor, integerOnly);
 }
 
+interface ByteAxisSpec {
+  domain: [number, number];
+  ticks: number[];
+  formatTick: (bytes: number) => string;
+}
+
+const BINARY_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+const DECIMAL_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+const BPS_UNITS = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
+
+function pickByteUnit(maxVal: number, base: 1000 | 1024, units: string[]): { factor: number; unit: string } {
+  if (!Number.isFinite(maxVal) || maxVal <= 0) {
+    return { factor: 1, unit: units[0] };
+  }
+  const idx = Math.min(units.length - 1, Math.floor(Math.log(maxVal) / Math.log(base)));
+  return { factor: Math.pow(base, idx), unit: units[idx] };
+}
+
+function decimalsForTickStep(stepInUnit: number, isBaseUnit: boolean): number {
+  if (isBaseUnit) return 0;
+  if (!Number.isFinite(stepInUnit) || stepInUnit <= 0) return 1;
+  if (stepInUnit < 0.05) return 3;
+  if (stepInUnit < 0.5) return 2;
+  if (stepInUnit < 5) return 1;
+  return 0;
+}
+
+/**
+ * Builds crisp, duplicate-free Y-axis ticks in the chosen byte unit (e.g. GiB / GB / MB/s)
+ * with either tight dynamic floor or 0-based floor.
+ */
+function buildByteAxis(
+  minBytes: number,
+  maxBytes: number,
+  base: 1000 | 1024,
+  units: string[],
+  tightFloor: boolean,
+  minSpanBytes: number,
+  hardCeilingBytes?: number,
+): ByteAxisSpec {
+  const safeMax = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : minSpanBytes;
+  const safeMin = Number.isFinite(minBytes) && minBytes >= 0 ? minBytes : 0;
+  const { factor, unit } = pickByteUnit(safeMax, base, units);
+  const isBase = factor === 1;
+
+  let loUnit = 0;
+  let hiUnit = safeMax / factor;
+
+  if (tightFloor) {
+    const rawSpan = Math.max(safeMax - safeMin, minSpanBytes);
+    const pad = rawSpan * 0.18;
+    const loBytes = Math.max(0, safeMin - pad);
+    const hiBytes =
+      hardCeilingBytes && hardCeilingBytes > 0
+        ? Math.min(hardCeilingBytes, safeMax + pad)
+        : safeMax + pad;
+    loUnit = loBytes / factor;
+    hiUnit = Math.max(loUnit + minSpanBytes / factor, hiBytes / factor);
+  }
+
+  const axis = buildNiceAxis(hiUnit, tightFloor ? loUnit : 0, isBase);
+  const stepUnit =
+    axis.ticks.length >= 2 ? Math.abs(axis.ticks[1] - axis.ticks[0]) : hiUnit / 4;
+  const dec = decimalsForTickStep(stepUnit, isBase);
+
+  return {
+    domain: [axis.domain[0] * factor, axis.domain[1] * factor],
+    ticks: axis.ticks.map((t) => t * factor),
+    formatTick: (val: number) => {
+      if (!Number.isFinite(val)) return `0 ${unit}`;
+      if (val <= 0) return `0 ${unit}`;
+      return `${(val / factor).toFixed(dec)} ${unit}`;
+    },
+  };
+}
+
 /**
  * Centered triangular weighted moving average to soften bursty packet spikes
  * while preserving trend peaks and endpoint alignment.
@@ -272,24 +352,114 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
   chartRows,
   tz,
   totals,
+  memTotalBytes,
+  diskTotalBytes,
+  diskKeys,
   tempKeys,
   powerKeys,
+  showDiskIOChart,
   showTempChart,
   showPowerChart,
 }: {
   chartRows: ChartRow[];
   tz: string;
-  totals?: { rx_bytes_delta: number; tx_bytes_delta: number };
+  totals?: {
+    rx_bytes_delta: number;
+    tx_bytes_delta: number;
+    disk_read_bytes_delta: number;
+    disk_write_bytes_delta: number;
+  };
+  memTotalBytes: number;
+  diskTotalBytes: number;
+  diskKeys: string[];
   tempKeys: string[];
   powerKeys: string[];
+  showDiskIOChart: boolean;
   showTempChart: boolean;
   showPowerChart: boolean;
 }) {
+  const [sensorFocus, setSensorFocus] = useState<'temp' | 'power' | null>(null);
+
   const tooltipLabelFormatter = (_: unknown, payload: ReadonlyArray<{ payload?: ChartRow }>) => {
     const ts = payload?.[0]?.payload?.ts;
     return typeof ts === 'string' ? formatTooltipTime(ts, tz) : '';
   };
 
+  // Physical RAM tight dynamic byte axis (binary GiB/MiB, no percentage)
+  const memAxis = useMemo(() => {
+    let minV = Number.POSITIVE_INFINITY;
+    let maxV = 0;
+    for (const r of chartRows) {
+      const v = r.memUsedBytes;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+    if (!Number.isFinite(minV)) minV = 0;
+    const minSpan = Math.max(16 * 1024 * 1024, memTotalBytes * 0.02);
+    return buildByteAxis(minV, maxV, 1024, BINARY_UNITS, true, minSpan, memTotalBytes || undefined);
+  }, [chartRows, memTotalBytes]);
+
+  // Disk space tight dynamic byte axis (decimal GB/TB/MB, per-disk or aggregate fallback)
+  const diskSpaceAxis = useMemo(() => {
+    let minV = Number.POSITIVE_INFINITY;
+    let maxV = 0;
+    const keys = diskKeys.length > 0 ? diskKeys.map((k) => `d_${k}`) : ['diskUsedBytes'];
+    for (const r of chartRows) {
+      for (const k of keys) {
+        const v = r[k];
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+    }
+    if (!Number.isFinite(minV)) minV = 0;
+    const minSpan = Math.max(1_000_000, maxV * 0.005);
+    return buildByteAxis(minV, maxV, 1000, DECIMAL_UNITS, true, minSpan);
+  }, [chartRows, diskKeys]);
+
+  // Net disk space delta over the displayed time window
+  const diskSpaceDelta = useMemo(() => {
+    let first: number | null = null;
+    let last: number | null = null;
+    for (const r of chartRows) {
+      const v = r.diskUsedBytes;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (first === null) first = v;
+        last = v;
+      }
+    }
+    if (first === null || last === null) return null;
+    return last - first;
+  }, [chartRows]);
+
+  // Disk I/O speed axis (0-based, KB/s / MB/s)
+  const diskIOAxis = useMemo(() => {
+    let maxV = 0;
+    for (const r of chartRows) {
+      const rd = typeof r.diskReadBps === 'number' ? r.diskReadBps : 0;
+      const wr = typeof r.diskWriteBps === 'number' ? r.diskWriteBps : 0;
+      if (rd > maxV) maxV = rd;
+      if (wr > maxV) maxV = wr;
+    }
+    return buildByteAxis(0, maxV, 1024, BPS_UNITS, false, 1024);
+  }, [chartRows]);
+
+  // Network speed axis (0-based, KB/s / MB/s)
+  const speedAxis = useMemo(() => {
+    let maxV = 0;
+    for (const r of chartRows) {
+      const rx = typeof r.rxBps === 'number' ? r.rxBps : 0;
+      const tx = typeof r.txBps === 'number' ? r.txBps : 0;
+      if (rx > maxV) maxV = rx;
+      if (tx > maxV) maxV = tx;
+    }
+    return buildByteAxis(0, maxV, 1024, BPS_UNITS, false, 1024);
+  }, [chartRows]);
+
+  // Combined Temperature & Power tight axes
   const tempAxis = useMemo(
     () =>
       buildTightSensorAxis(
@@ -316,27 +486,12 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
     [chartRows, powerKeys],
   );
 
-  const speedAxis = useMemo(() => {
-    let maxV = 0;
-    for (const r of chartRows) {
-      const rx = typeof r.rxBps === 'number' ? r.rxBps : 0;
-      const tx = typeof r.txBps === 'number' ? r.txBps : 0;
-      if (rx > maxV) maxV = rx;
-      if (tx > maxV) maxV = tx;
-    }
-    return buildNiceAxis(maxV, 0);
-  }, [chartRows]);
-
-  const trafficAxis = useMemo(() => {
-    let maxV = 0;
-    for (const r of chartRows) {
-      const rx = typeof r.rxDeltaBytes === 'number' ? r.rxDeltaBytes : 0;
-      const tx = typeof r.txDeltaBytes === 'number' ? r.txDeltaBytes : 0;
-      if (rx > maxV) maxV = rx;
-      if (tx > maxV) maxV = tx;
-    }
-    return buildNiceAxis(maxV, 0);
-  }, [chartRows]);
+  const showSensorChart = showTempChart || showPowerChart;
+  const bothTempAndPower = showTempChart && showPowerChart;
+  const tempDimmed = bothTempAndPower && sensorFocus === 'power';
+  const powerDimmed = bothTempAndPower && sensorFocus === 'temp';
+  const tempFocused = bothTempAndPower && sensorFocus === 'temp';
+  const powerFocused = bothTempAndPower && sensorFocus === 'power';
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -418,11 +573,15 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 2. Physical RAM & Physical Disk Usage */}
+      {/* 2. Physical RAM Usage (independent, actual capacity, no %) */}
       <div className="yd-card p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <span className="text-sm font-semibold text-zinc-800">物理内存与磁盘用量</span>
-          <span className="text-xs text-zinc-400">占用率 %</span>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <span className="text-sm font-semibold text-zinc-800">物理内存用量</span>
+          {memTotalBytes > 0 && (
+            <span className="font-mono text-xs text-zinc-400">
+              总计 {formatBytes(memTotalBytes)}
+            </span>
+          )}
         </div>
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
@@ -436,40 +595,38 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 minTickGap={24}
               />
               <YAxis
-                domain={[0, 100]}
+                domain={memAxis.domain}
+                ticks={memAxis.ticks}
                 padding={{ top: 6, bottom: 4 }}
                 tick={{ fontSize: 11, fill: '#71717a' }}
                 tickLine={false}
                 axisLine={false}
-                tickFormatter={(v) => `${v}%`}
-                width={42}
+                tickFormatter={(v) => memAxis.formatTick(Number(v))}
+                width={68}
               />
               <Tooltip
                 labelFormatter={tooltipLabelFormatter}
-                formatter={(val, name) => [`${val}%`, name]}
+                formatter={(val, name, item) => {
+                  const used = Number(val ?? 0);
+                  const total = Number((item?.payload as ChartRow | undefined)?.memTotalBytes ?? memTotalBytes);
+                  return [
+                    total > 0 ? `${formatBytes(used)} / ${formatBytes(total)}` : formatBytes(used),
+                    name,
+                  ];
+                }}
                 contentStyle={TOOLTIP_STYLE}
               />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Area
                 type="monotone"
-                dataKey="memPct"
-                name="物理内存 %"
+                dataKey="memUsedBytes"
+                name="已用内存"
                 stroke="#10b981"
                 fill="#d1fae5"
                 fillOpacity={0.38}
                 strokeWidth={2}
                 dot={false}
-                isAnimationActive={false}
-              />
-              <Area
-                type="monotone"
-                dataKey="diskPct"
-                name="磁盘用量 %"
-                stroke="#6366f1"
-                fill="#e0e7ff"
-                fillOpacity={0.28}
-                strokeWidth={2}
-                dot={false}
+                connectNulls
                 isAnimationActive={false}
               />
             </AreaChart>
@@ -477,11 +634,175 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 3. Network Speed (smoothed curve; uses P95 on merged granularities, Mijia style) */}
+      {/* 3. Disk Space History (independent, per-disk actual capacity, no %) */}
       <div className="yd-card p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <span className="text-sm font-semibold text-zinc-800">磁盘空间历史</span>
+          <div className="flex items-center gap-2 font-mono text-xs">
+            {diskSpaceDelta !== null && (
+              <span
+                className={
+                  diskSpaceDelta > 0
+                    ? 'text-amber-600'
+                    : diskSpaceDelta < 0
+                      ? 'text-emerald-600'
+                      : 'text-zinc-400'
+                }
+              >
+                {formatSignedDiskBytes(diskSpaceDelta)}
+              </span>
+            )}
+            {diskTotalBytes > 0 && (
+              <span className="text-zinc-400">总计 {formatDiskBytes(diskTotalBytes)}</span>
+            )}
+          </div>
+        </div>
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={chartRows} margin={CHART_MARGIN}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={24}
+              />
+              <YAxis
+                domain={diskSpaceAxis.domain}
+                ticks={diskSpaceAxis.ticks}
+                padding={{ top: 6, bottom: 4 }}
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                tickFormatter={(v) => diskSpaceAxis.formatTick(Number(v))}
+                width={74}
+              />
+              <Tooltip
+                labelFormatter={tooltipLabelFormatter}
+                formatter={(val, name, item) => {
+                  const used = Number(val ?? 0);
+                  const row = item?.payload as ChartRow | undefined;
+                  const keyStr = String(item?.dataKey ?? '');
+                  const totalKey = keyStr.startsWith('d_') ? `dt_${keyStr.slice(2)}` : 'diskTotalBytes';
+                  const total = Number(row?.[totalKey] ?? 0);
+                  return [
+                    total > 0 ? `${formatDiskBytes(used)} / ${formatDiskBytes(total)}` : formatDiskBytes(used),
+                    name,
+                  ];
+                }}
+                contentStyle={TOOLTIP_STYLE}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              {diskKeys.length > 0 ? (
+                diskKeys.map((k, idx) => (
+                  <Line
+                    key={k}
+                    type="monotone"
+                    dataKey={`d_${k}`}
+                    name={k}
+                    stroke={DISK_COLORS[idx % DISK_COLORS.length]}
+                    strokeWidth={2}
+                    dot={false}
+                    connectNulls
+                    isAnimationActive={false}
+                  />
+                ))
+              ) : (
+                <Line
+                  type="monotone"
+                  dataKey="diskUsedBytes"
+                  name="已用空间"
+                  stroke="#6366f1"
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls
+                  isAnimationActive={false}
+                />
+              )}
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* 4. Disk Read/Write Speed (symmetric with Network Speed; auto-hidden when no disk I/O) */}
+      {showDiskIOChart && (
+        <div className="yd-card p-4">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-zinc-800">磁盘读写速率</span>
+            {totals && (
+              <span className="font-mono text-xs text-zinc-500">
+                读 {formatDiskBytes(totals.disk_read_bytes_delta)} · 写{' '}
+                {formatDiskBytes(totals.disk_write_bytes_delta)}
+              </span>
+            )}
+          </div>
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={chartRows} margin={CHART_MARGIN}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={24}
+                />
+                <YAxis
+                  domain={diskIOAxis.domain}
+                  ticks={diskIOAxis.ticks}
+                  padding={{ top: 6, bottom: 4 }}
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v) => diskIOAxis.formatTick(Number(v))}
+                  width={76}
+                />
+                <Tooltip
+                  labelFormatter={tooltipLabelFormatter}
+                  formatter={(val, name) => [formatBps(Number(val)), name]}
+                  contentStyle={TOOLTIP_STYLE}
+                />
+                <Legend wrapperStyle={{ fontSize: 11 }} />
+                <Area
+                  type="monotone"
+                  dataKey="diskReadBps"
+                  name="读速率"
+                  stroke="#10b981"
+                  fill="#a7f3d0"
+                  fillOpacity={0.24}
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls
+                  isAnimationActive={false}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="diskWriteBps"
+                  name="写速率"
+                  stroke="#0284c7"
+                  fill="#bae6fd"
+                  fillOpacity={0.24}
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls
+                  isAnimationActive={false}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
+
+      {/* 5. Network Speed (area = visual volume integral + exact window total badge in header) */}
+      <div className="yd-card p-4">
+        <div className="mb-3 flex items-center justify-between gap-2">
           <span className="text-sm font-semibold text-zinc-800">网络上下行速率</span>
-          <span className="text-xs text-zinc-400">平滑吞吐速率</span>
+          {totals && (
+            <span className="font-mono text-xs text-zinc-500">
+              ↓ {formatBytes(totals.rx_bytes_delta)} · ↑ {formatBytes(totals.tx_bytes_delta)}
+            </span>
+          )}
         </div>
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
@@ -501,8 +822,8 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 tick={{ fontSize: 11, fill: '#71717a' }}
                 tickLine={false}
                 axisLine={false}
-                tickFormatter={(v) => formatBps(Number(v))}
-                width={74}
+                tickFormatter={(v) => speedAxis.formatTick(Number(v))}
+                width={76}
               />
               <Tooltip
                 labelFormatter={tooltipLabelFormatter}
@@ -539,197 +860,183 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 4. Network Traffic Consumption (smoothed line chart, Mijia style) */}
-      <div className="yd-card p-4">
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <span className="text-sm font-semibold text-zinc-800">区间网络流量消耗</span>
-          {totals && (
-            <span className="font-mono text-xs text-zinc-500">
-              ↓ {formatBytes(totals.rx_bytes_delta)} · ↑ {formatBytes(totals.tx_bytes_delta)}
+      {/* 6. Merged Hardware Temperature & Power (dual Y-axis, Mijia style) */}
+      {showSensorChart && (
+        <div className="yd-card p-4">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-zinc-800">
+              {bothTempAndPower
+                ? '硬件温度与功率'
+                : showTempChart
+                  ? '硬件温度 (°C)'
+                  : '硬件功率 (W)'}
             </span>
+            <span className="text-xs text-zinc-400">
+              {bothTempAndPower ? '左轴 °C · 右轴 W' : showTempChart ? '自动探测传感器' : 'hwmon / RAPL'}
+            </span>
+          </div>
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={chartRows} margin={CHART_MARGIN}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={24}
+                />
+                {showTempChart && (
+                  <YAxis
+                    yAxisId="temp"
+                    domain={tempAxis.domain}
+                    ticks={tempAxis.ticks}
+                    padding={{ top: 6, bottom: 4 }}
+                    tick={{
+                      fontSize: 11,
+                      fill: tempDimmed ? '#d4d4d8' : tempFocused ? '#d97706' : '#71717a',
+                    }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(v) => `${v} ℃`}
+                    width={50}
+                  />
+                )}
+                {showPowerChart && (
+                  <YAxis
+                    yAxisId="power"
+                    orientation={showTempChart ? 'right' : 'left'}
+                    domain={powerAxis.domain}
+                    ticks={powerAxis.ticks}
+                    padding={{ top: 6, bottom: 4 }}
+                    tick={{
+                      fontSize: 11,
+                      fill: powerDimmed ? '#d4d4d8' : powerFocused ? '#0284c7' : '#71717a',
+                    }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(v) => `${v} W`}
+                    width={52}
+                  />
+                )}
+                <Tooltip
+                  labelFormatter={tooltipLabelFormatter}
+                  formatter={(val, name, item) => {
+                    const dk = String(item?.dataKey ?? '');
+                    const isPower = dk === 'powerAvg' || dk.startsWith('p_');
+                    return [isPower ? `${val} W` : `${val} ℃`, name];
+                  }}
+                  contentStyle={TOOLTIP_STYLE}
+                />
+                <Legend wrapperStyle={{ fontSize: 11 }} />
+                {showTempChart &&
+                  (tempKeys.length > 0 ? (
+                    tempKeys.map((k, idx) => (
+                      <Line
+                        key={`t_${k}`}
+                        yAxisId="temp"
+                        type="monotone"
+                        dataKey={`t_${k}`}
+                        name={k}
+                        stroke={
+                          bothTempAndPower
+                            ? TEMP_COLORS[idx % TEMP_COLORS.length]
+                            : SENSOR_COLORS[idx % SENSOR_COLORS.length]
+                        }
+                        strokeWidth={tempFocused ? 2.4 : tempDimmed ? 1.1 : 1.85}
+                        strokeOpacity={tempDimmed ? 0.18 : 1}
+                        dot={false}
+                        connectNulls
+                        isAnimationActive={false}
+                      />
+                    ))
+                  ) : (
+                    <Line
+                      yAxisId="temp"
+                      type="monotone"
+                      dataKey="tempAvg"
+                      name="主温度"
+                      stroke="#f59e0b"
+                      strokeWidth={tempFocused ? 2.4 : tempDimmed ? 1.1 : 2}
+                      strokeOpacity={tempDimmed ? 0.18 : 1}
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
+                  ))}
+                {showPowerChart &&
+                  (powerKeys.length > 0 ? (
+                    powerKeys.map((k, idx) => (
+                      <Line
+                        key={`p_${k}`}
+                        yAxisId="power"
+                        type="monotone"
+                        dataKey={`p_${k}`}
+                        name={k}
+                        stroke={
+                          bothTempAndPower
+                            ? POWER_COLORS[idx % POWER_COLORS.length]
+                            : SENSOR_COLORS[idx % SENSOR_COLORS.length]
+                        }
+                        strokeWidth={powerFocused ? 2.4 : powerDimmed ? 1.1 : 1.85}
+                        strokeOpacity={powerDimmed ? 0.18 : 1}
+                        strokeDasharray={bothTempAndPower ? '4 2' : undefined}
+                        dot={false}
+                        connectNulls
+                        isAnimationActive={false}
+                      />
+                    ))
+                  ) : (
+                    <Line
+                      yAxisId="power"
+                      type="monotone"
+                      dataKey="powerAvg"
+                      name="总功率"
+                      stroke="#0284c7"
+                      strokeWidth={powerFocused ? 2.4 : powerDimmed ? 1.1 : 2}
+                      strokeOpacity={powerDimmed ? 0.18 : 1}
+                      strokeDasharray={bothTempAndPower ? '4 2' : undefined}
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
+                  ))}
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+
+          {bothTempAndPower && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSensorFocus((cur) => (cur === 'temp' ? null : 'temp'))}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-all cursor-pointer ${
+                  tempFocused
+                    ? 'border-amber-300 bg-amber-50 text-amber-700 font-medium'
+                    : tempDimmed
+                      ? 'border-zinc-200 bg-white text-zinc-400 opacity-50 hover:opacity-85'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                }`}
+              >
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                仅看温度 (℃)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSensorFocus((cur) => (cur === 'power' ? null : 'power'))}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-all cursor-pointer ${
+                  powerFocused
+                    ? 'border-sky-300 bg-sky-50 text-sky-700 font-medium'
+                    : powerDimmed
+                      ? 'border-zinc-200 bg-white text-zinc-400 opacity-50 hover:opacity-85'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                }`}
+              >
+                <span className="h-2 w-2 rounded-full bg-sky-600" />
+                仅看功率 (W)
+              </button>
+            </div>
           )}
-        </div>
-        <div className="h-56">
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={chartRows} margin={CHART_MARGIN}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
-              <XAxis
-                dataKey="label"
-                tick={{ fontSize: 11, fill: '#71717a' }}
-                tickLine={false}
-                axisLine={false}
-                minTickGap={24}
-              />
-              <YAxis
-                domain={trafficAxis.domain}
-                ticks={trafficAxis.ticks}
-                padding={{ top: 6, bottom: 4 }}
-                tick={{ fontSize: 11, fill: '#71717a' }}
-                tickLine={false}
-                axisLine={false}
-                tickFormatter={(v) => formatBytes(Number(v))}
-                width={74}
-              />
-              <Tooltip
-                labelFormatter={tooltipLabelFormatter}
-                formatter={(val, name) => [formatBytes(Number(val)), name]}
-                contentStyle={TOOLTIP_STYLE}
-              />
-              <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Line
-                type="monotone"
-                dataKey="rxDeltaBytes"
-                name="下行流量"
-                stroke="#10b981"
-                strokeWidth={2}
-                dot={false}
-                connectNulls
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
-                dataKey="txDeltaBytes"
-                name="上行流量"
-                stroke="#0284c7"
-                strokeWidth={2}
-                dot={false}
-                connectNulls
-                isAnimationActive={false}
-              />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
-      {/* 5. Conditional Hardware Temperature Chart (tight dynamic floor, not forced to 0) */}
-      {showTempChart && (
-        <div className="yd-card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <span className="text-sm font-semibold text-zinc-800">硬件温度 (°C)</span>
-            <span className="text-xs text-zinc-400">自动探测传感器</span>
-          </div>
-          <div className="h-56">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartRows} margin={CHART_MARGIN}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  tick={{ fontSize: 11, fill: '#71717a' }}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={24}
-                />
-                <YAxis
-                  domain={tempAxis.domain}
-                  ticks={tempAxis.ticks}
-                  padding={{ top: 6, bottom: 4 }}
-                  tick={{ fontSize: 11, fill: '#71717a' }}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={(v) => `${v} ℃`}
-                  width={48}
-                />
-                <Tooltip
-                  labelFormatter={tooltipLabelFormatter}
-                  formatter={(val, name) => [`${val} ℃`, name]}
-                  contentStyle={TOOLTIP_STYLE}
-                />
-                <Legend wrapperStyle={{ fontSize: 11 }} />
-                {tempKeys.length > 0 ? (
-                  tempKeys.map((k, idx) => (
-                    <Line
-                      key={k}
-                      type="monotone"
-                      dataKey={`t_${k}`}
-                      name={k}
-                      stroke={SENSOR_COLORS[idx % SENSOR_COLORS.length]}
-                      strokeWidth={1.85}
-                      dot={false}
-                      connectNulls
-                      isAnimationActive={false}
-                    />
-                  ))
-                ) : (
-                  <Line
-                    type="monotone"
-                    dataKey="tempAvg"
-                    name="主温度"
-                    stroke="#f59e0b"
-                    strokeWidth={2}
-                    dot={false}
-                    connectNulls
-                    isAnimationActive={false}
-                  />
-                )}
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      )}
-
-      {/* 6. Conditional Hardware Power Chart (tight dynamic floor, Mijia style) */}
-      {showPowerChart && (
-        <div className="yd-card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <span className="text-sm font-semibold text-zinc-800">硬件功率 (W)</span>
-            <span className="text-xs text-zinc-400">hwmon / RAPL</span>
-          </div>
-          <div className="h-56">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartRows} margin={CHART_MARGIN}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  tick={{ fontSize: 11, fill: '#71717a' }}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={24}
-                />
-                <YAxis
-                  domain={powerAxis.domain}
-                  ticks={powerAxis.ticks}
-                  padding={{ top: 6, bottom: 4 }}
-                  tick={{ fontSize: 11, fill: '#71717a' }}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={(v) => `${v} W`}
-                  width={52}
-                />
-                <Tooltip
-                  labelFormatter={tooltipLabelFormatter}
-                  formatter={(val, name) => [`${val} W`, name]}
-                  contentStyle={TOOLTIP_STYLE}
-                />
-                <Legend wrapperStyle={{ fontSize: 11 }} />
-                {powerKeys.length > 0 ? (
-                  powerKeys.map((k, idx) => (
-                    <Line
-                      key={k}
-                      type="monotone"
-                      dataKey={`p_${k}`}
-                      name={k}
-                      stroke={SENSOR_COLORS[idx % SENSOR_COLORS.length]}
-                      strokeWidth={1.85}
-                      dot={false}
-                      connectNulls
-                      isAnimationActive={false}
-                    />
-                  ))
-                ) : (
-                  <Line
-                    type="monotone"
-                    dataKey="powerAvg"
-                    name="总功率"
-                    stroke="#0284c7"
-                    strokeWidth={2}
-                    dot={false}
-                    connectNulls
-                    isAnimationActive={false}
-                  />
-                )}
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
         </div>
       )}
     </div>
@@ -891,8 +1198,16 @@ export default function ProbeDetailPage() {
     const txBpsSmoothed = smoothNumericSeries(
       pts.map((p) => (gran !== 'raw' && p.net_tx_bps_p95 > 0 ? p.net_tx_bps_p95 : p.net_tx_bps_avg)),
     );
-    const rxDeltaSmoothed = smoothNumericSeries(pts.map((p) => p.net_rx_bytes_delta));
-    const txDeltaSmoothed = smoothNumericSeries(pts.map((p) => p.net_tx_bytes_delta));
+    const diskReadSmoothed = smoothNumericSeries(
+      pts.map((p) =>
+        gran !== 'raw' && p.disk_read_bps_p95 > 0 ? p.disk_read_bps_p95 : p.disk_read_bps_avg,
+      ),
+    );
+    const diskWriteSmoothed = smoothNumericSeries(
+      pts.map((p) =>
+        gran !== 'raw' && p.disk_write_bps_p95 > 0 ? p.disk_write_bps_p95 : p.disk_write_bps_avg,
+      ),
+    );
 
     return pts.map((p, idx) => {
       const row: Record<string, string | number | null | undefined> = {
@@ -903,14 +1218,14 @@ export default function ProbeDetailPage() {
         load1: p.load_1,
         load5: p.load_5,
         load15: p.load_15,
-        memPct: Number(formatPercent(p.mem_used_bytes, p.mem_total_bytes).toFixed(1)),
-        memUsedGiB: Number((p.mem_used_bytes / 1024 ** 3).toFixed(2)),
-        diskPct: Number(formatPercent(p.disk_used_bytes, p.disk_total_bytes).toFixed(1)),
-        diskUsedGB: Number((p.disk_used_bytes / 1e9).toFixed(2)),
+        memUsedBytes: p.mem_used_bytes,
+        memTotalBytes: p.mem_total_bytes,
+        diskUsedBytes: p.disk_used_bytes,
+        diskTotalBytes: p.disk_total_bytes,
+        diskReadBps: diskReadSmoothed[idx],
+        diskWriteBps: diskWriteSmoothed[idx],
         rxBps: rxBpsSmoothed[idx],
         txBps: txBpsSmoothed[idx],
-        rxDeltaBytes: rxDeltaSmoothed[idx],
-        txDeltaBytes: txDeltaSmoothed[idx],
         tempAvg: p.temp_c_avg ?? null,
         powerAvg: p.power_w_avg ?? null,
       };
@@ -923,6 +1238,16 @@ export default function ProbeDetailPage() {
         for (const [k, v] of Object.entries(p.powers)) {
           row[`p_${k}`] = v;
         }
+      }
+      if (p.disks) {
+        for (const [k, snap] of Object.entries(p.disks)) {
+          row[`d_${k}`] = snap.used_bytes;
+          row[`dt_${k}`] = snap.total_bytes;
+        }
+      } else if ((historyData?.disk_keys?.length ?? 0) === 1) {
+        const onlyDisk = historyData!.disk_keys[0];
+        row[`d_${onlyDisk}`] = p.disk_used_bytes;
+        row[`dt_${onlyDisk}`] = p.disk_total_bytes;
       }
       return row;
     });
@@ -951,6 +1276,12 @@ export default function ProbeDetailPage() {
   const subRegion = formatRegionWithoutCountry(node.location);
   const tempKeys = historyData?.sensor_keys.temps ?? EMPTY_KEYS;
   const powerKeys = historyData?.sensor_keys.powers ?? EMPTY_KEYS;
+  const diskKeys = historyData?.disk_keys ?? EMPTY_KEYS;
+  const hasDiskIOData =
+    (historyData?.totals.disk_read_bytes_delta ?? 0) > 0 ||
+    (historyData?.totals.disk_write_bytes_delta ?? 0) > 0 ||
+    (historyData?.points ?? []).some((p) => p.disk_read_bps_max > 0 || p.disk_write_bps_max > 0);
+  const showDiskIOChart = node.capabilities.has_disk_io || hasDiskIOData;
   const showTempChart = node.capabilities.has_temp_sensor || tempKeys.length > 0;
   const showPowerChart = node.capabilities.has_power_sensor || powerKeys.length > 0;
 
@@ -1449,8 +1780,12 @@ export default function ProbeDetailPage() {
             chartRows={chartRows}
             tz={tz}
             totals={historyData?.totals}
+            memTotalBytes={node.stats.mem_total_bytes || node.system.mem_total_bytes}
+            diskTotalBytes={node.stats.disk_total_bytes || node.system.disk_total_bytes}
+            diskKeys={diskKeys}
             tempKeys={tempKeys}
             powerKeys={powerKeys}
+            showDiskIOChart={showDiskIOChart}
             showTempChart={showTempChart}
             showPowerChart={showPowerChart}
           />

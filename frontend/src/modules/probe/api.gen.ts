@@ -6,11 +6,15 @@
 export interface PhysicalDisk {
   device: string;
   model: string;
-  kind: 'nvme' | 'ssd' | 'hdd' | 'virtio' | 'other';
+  kind: 'nvme' | 'ssd' | 'hdd' | 'virtio' | 'flash' | 'other';
   physical_bytes: number /* int64 */;
   fs_total_bytes: number /* int64 */;
   fs_used_bytes: number /* int64 */;
   temp_c?: number /* float64 */;
+}
+export interface DiskUsageSnapshot {
+  used_bytes: number /* int64 */;
+  total_bytes: number /* int64 */;
 }
 export interface SensorTempReading {
   key: string;
@@ -56,6 +60,10 @@ export interface ReportMemory {
 export interface ReportDisk {
   total_bytes: number /* int64 */;
   used_bytes: number /* int64 */;
+  read_bps?: number /* int64 */;
+  write_bps?: number /* int64 */;
+  read_bytes_delta?: number /* int64 */;
+  write_bytes_delta?: number /* int64 */;
   physical_disks?: PhysicalDisk[];
 }
 export interface ReportNetwork {
@@ -121,6 +129,8 @@ export interface NodeLiveStats {
   mem_total_bytes: number /* int64 */;
   disk_used_bytes: number /* int64 */;
   disk_total_bytes: number /* int64 */;
+  disk_read_bps: number /* int64 */;
+  disk_write_bps: number /* int64 */;
   rx_bps: number /* int64 */;
   tx_bps: number /* int64 */;
   total_rx_bytes: number /* int64 */;
@@ -132,6 +142,7 @@ export interface NodeLiveStats {
 export interface NodeCapabilities {
   has_temp_sensor: boolean;
   has_power_sensor: boolean;
+  has_disk_io: boolean;
 }
 export interface NodeSummaryView {
   node_id: string;
@@ -192,6 +203,8 @@ export interface ProbeStreamEvent {
 export interface HistoryTrafficTotals {
   rx_bytes_delta: number /* int64 */;
   tx_bytes_delta: number /* int64 */;
+  disk_read_bytes_delta: number /* int64 */;
+  disk_write_bytes_delta: number /* int64 */;
 }
 export interface HistorySensorKeys {
   temps: string[];
@@ -208,6 +221,14 @@ export interface HistoryPoint {
   mem_total_bytes: number /* int64 */;
   disk_used_bytes: number /* int64 */;
   disk_total_bytes: number /* int64 */;
+  disk_read_bps_avg: number /* int64 */;
+  disk_read_bps_p95: number /* int64 */;
+  disk_read_bps_max: number /* int64 */;
+  disk_write_bps_avg: number /* int64 */;
+  disk_write_bps_p95: number /* int64 */;
+  disk_write_bps_max: number /* int64 */;
+  disk_read_bytes_delta: number /* int64 */;
+  disk_write_bytes_delta: number /* int64 */;
   net_rx_bps_avg: number /* int64 */;
   net_rx_bps_p95: number /* int64 */;
   net_rx_bps_max: number /* int64 */;
@@ -222,6 +243,7 @@ export interface HistoryPoint {
   power_w_max?: number /* float64 */;
   temps?: { [key: string]: number /* float64 */};
   powers?: { [key: string]: number /* float64 */};
+  disks?: { [key: string]: DiskUsageSnapshot};
 }
 export interface NodeHistoryResponse {
   node_id: string;
@@ -231,5 +253,6 @@ export interface NodeHistoryResponse {
   timezone: string;
   totals: HistoryTrafficTotals;
   sensor_keys: HistorySensorKeys;
+  disk_keys: string[];
   points: HistoryPoint[];
 }

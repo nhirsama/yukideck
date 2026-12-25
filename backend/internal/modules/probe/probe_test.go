@@ -105,6 +105,7 @@ func (m *memStore) UpsertNodeOnReport(_ context.Context, rec NodeRecord) (*NodeR
 		rec.TrafficResetAt = old.TrafficResetAt
 		rec.HasTempSensor = old.HasTempSensor || rec.HasTempSensor
 		rec.HasPowerSensor = old.HasPowerSensor || rec.HasPowerSensor
+		rec.HasDiskIO = old.HasDiskIO || rec.HasDiskIO
 		rec.CreatedAt = old.CreatedAt
 	} else {
 		rec.CreatedAt = time.Now().UTC()
@@ -130,6 +131,7 @@ func (m *memStore) FlushNodeRuntimeState(_ context.Context, st FlushNodeState) e
 		rec.TotalTxBytes = st.TotalTxBytes
 		rec.HasTempSensor = rec.HasTempSensor || st.HasTempSensor
 		rec.HasPowerSensor = rec.HasPowerSensor || st.HasPowerSensor
+		rec.HasDiskIO = rec.HasDiskIO || st.HasDiskIO
 		ts := st.LastSeenAt
 		rec.LastSeenAt = &ts
 		m.nodes[k] = rec
@@ -721,5 +723,92 @@ func TestPercentile95Calculation(t *testing.T) {
 	}
 	if got := percentile95Int64([]int64{42}); got != 42 {
 		t.Fatalf("expected single-element P95=42, got %d", got)
+	}
+}
+
+func TestDiskHistoryAndIOAggregation(t *testing.T) {
+	store := newMemStore()
+	svc := NewService(store, &mockGeoResolver{}, nil)
+	clk := &testClock{cur: time.Date(2026, 12, 26, 8, 0, 10, 0, time.UTC)}
+	svc.nowFn = clk.Now
+
+	ctx := auth.WithUser(context.Background(), &auth.User{ID: 9, Timezone: "Asia/Shanghai"})
+
+	// Report 3 ticks across 2 minutes with 2 physical disks + disk I/O
+	for i := 0; i < 3; i++ {
+		readBps := int64((i + 1) * 10_000_000)
+		writeBps := int64((i + 1) * 5_000_000)
+		_, err := svc.Report(ctx, 9, "nas-1", true, "10.0.0.5", ReportRequest{
+			System: &ReportSystem{Hostname: "nas-1", CPUCores: 4, MemTotalBytes: 16 << 30},
+			Memory: ReportMemory{TotalBytes: 16 << 30, UsedBytes: 4 << 30},
+			Disk: ReportDisk{
+				TotalBytes:      1_500_000_000_000,
+				UsedBytes:       int64(300_000_000_000 + i*1_000_000_000),
+				ReadBps:         readBps,
+				WriteBps:        writeBps,
+				ReadBytesDelta:  readBps * 3,
+				WriteBytesDelta: writeBps * 3,
+				PhysicalDisks: []PhysicalDisk{
+					{
+						Device:        "nvme0n1",
+						Model:         "Samsung 980",
+						Kind:          "nvme",
+						PhysicalBytes: 500_000_000_000,
+						FSTotalBytes:  500_000_000_000,
+						FSUsedBytes:   int64(100_000_000_000 + i*500_000_000),
+					},
+					{
+						Device:        "sda",
+						Model:         "WD Red",
+						Kind:          "hdd",
+						PhysicalBytes: 1_000_000_000_000,
+						FSTotalBytes:  1_000_000_000_000,
+						FSUsedBytes:   int64(200_000_000_000 + i*500_000_000),
+					},
+				},
+			},
+			Network: ReportNetwork{BootID: "b1", BootRxBytes: 1000, BootTxBytes: 500},
+		})
+		if err != nil {
+			t.Fatalf("report %d failed: %v", i, err)
+		}
+		clk.Advance(35 * time.Second)
+	}
+
+	detail, err := svc.GetNodeDetail(ctx, 9, "nas-1", false)
+	if err != nil {
+		t.Fatalf("detail failed: %v", err)
+	}
+	if !detail.Node.Capabilities.HasDiskIO {
+		t.Fatalf("expected HasDiskIO=true")
+	}
+
+	// Flush & rollup to hourly
+	if err := svc.RollupAndPurge(ctx); err != nil {
+		t.Fatalf("rollup failed: %v", err)
+	}
+	svc.Flush(ctx, true)
+	if err := svc.RollupAndPurge(ctx); err != nil {
+		t.Fatalf("second rollup failed: %v", err)
+	}
+
+	hist, err := svc.GetNodeHistory(ctx, 9, "nas-1", HistoryQuery{Range: "24h", Granularity: "hour", Timezone: "UTC"})
+	if err != nil {
+		t.Fatalf("history failed: %v", err)
+	}
+	if len(hist.DiskKeys) != 2 || hist.DiskKeys[0] != "nvme0n1" || hist.DiskKeys[1] != "sda" {
+		t.Fatalf("expected disk_keys [nvme0n1 sda], got %v", hist.DiskKeys)
+	}
+	if hist.Totals.DiskReadBytesDelta != (10+20+30)*3*1_000_000 {
+		t.Fatalf("unexpected DiskReadBytesDelta: %d", hist.Totals.DiskReadBytesDelta)
+	}
+	if hist.Totals.DiskWriteBytesDelta != (5+10+15)*3*1_000_000 {
+		t.Fatalf("unexpected DiskWriteBytesDelta: %d", hist.Totals.DiskWriteBytesDelta)
+	}
+	if len(hist.Points) == 0 || hist.Points[0].Disks["nvme0n1"].UsedBytes != 101_000_000_000 {
+		t.Fatalf("expected latest per-disk nvme0n1 used=101GB, got %+v", hist.Points)
+	}
+	if hist.Points[0].DiskReadBpsP95 <= 0 || hist.Points[0].DiskWriteBpsP95 <= 0 {
+		t.Fatalf("expected positive disk I/O P95, got read=%d write=%d", hist.Points[0].DiskReadBpsP95, hist.Points[0].DiskWriteBpsP95)
 	}
 }

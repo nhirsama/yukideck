@@ -20,7 +20,139 @@ pub struct PhysicalDisk {
 pub struct ReportDisk {
     pub total_bytes: u64,
     pub used_bytes: u64,
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub read_bytes_delta: u64,
+    pub write_bytes_delta: u64,
     pub physical_disks: Vec<PhysicalDisk>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiskIoSample {
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub read_bytes_delta: u64,
+    pub write_bytes_delta: u64,
+}
+
+/// Samples physical block device read/write throughput from `/proc/diskstats`.
+/// Linux always reports sector counts in 512-byte units regardless of physical block size.
+pub struct DiskIoSampler {
+    prev: HashMap<String, (u64, u64)>,
+    prev_at: Option<std::time::Instant>,
+}
+
+impl DiskIoSampler {
+    pub fn new(disks: &[PhysicalDisk]) -> Self {
+        let allowed = physical_block_names(disks);
+        let snap = read_diskstats_snapshot(&allowed);
+        Self {
+            prev: snap,
+            prev_at: Some(std::time::Instant::now()),
+        }
+    }
+
+    pub fn sample(&mut self, disks: &[PhysicalDisk]) -> DiskIoSample {
+        let now = std::time::Instant::now();
+        let allowed = physical_block_names(disks);
+        let cur = read_diskstats_snapshot(&allowed);
+
+        let mut delta_read_bytes: u64 = 0;
+        let mut delta_write_bytes: u64 = 0;
+
+        for (dev, &(r_sec, w_sec)) in &cur {
+            if let Some(&(pr_sec, pw_sec)) = self.prev.get(dev) {
+                delta_read_bytes = delta_read_bytes
+                    .saturating_add(r_sec.saturating_sub(pr_sec).saturating_mul(512));
+                delta_write_bytes = delta_write_bytes
+                    .saturating_add(w_sec.saturating_sub(pw_sec).saturating_mul(512));
+            }
+        }
+
+        let (read_bps, write_bps) = match self.prev_at {
+            Some(pat) => {
+                let dt = now.duration_since(pat).as_secs_f64();
+                if dt > 0.05 {
+                    (
+                        (delta_read_bytes as f64 / dt).round() as u64,
+                        (delta_write_bytes as f64 / dt).round() as u64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
+
+        self.prev = cur;
+        self.prev_at = Some(now);
+
+        DiskIoSample {
+            read_bps,
+            write_bps,
+            read_bytes_delta: delta_read_bytes,
+            write_bytes_delta: delta_write_bytes,
+        }
+    }
+}
+
+fn physical_block_names(disks: &[PhysicalDisk]) -> HashSet<&str> {
+    disks
+        .iter()
+        .filter(|d| d.kind != "flash" && !d.device.is_empty())
+        .map(|d| d.device.as_str())
+        .collect()
+}
+
+fn read_diskstats_snapshot(allowed: &HashSet<&str>) -> HashMap<String, (u64, u64)> {
+    if allowed.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(content) = fs::read_to_string("/proc/diskstats") else {
+        return HashMap::new();
+    };
+    parse_diskstats(&content, allowed)
+}
+
+pub(crate) fn parse_diskstats(
+    content: &str,
+    allowed: &HashSet<&str>,
+) -> HashMap<String, (u64, u64)> {
+    let mut out = HashMap::new();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let _major = match parts.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let _minor = match parts.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let dev = match parts.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        if !allowed.contains(dev) {
+            continue;
+        }
+        // Fields after device name (0-indexed):
+        // 0: reads_completed, 1: reads_merged, 2: sectors_read, 3: ms_reading,
+        // 4: writes_completed, 5: writes_merged, 6: sectors_written
+        let _r_comp = parts.next();
+        let _r_merged = parts.next();
+        let Some(r_sec) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let _r_ms = parts.next();
+        let _w_comp = parts.next();
+        let _w_merged = parts.next();
+        let Some(w_sec) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        out.insert(dev.to_string(), (r_sec, w_sec));
+    }
+    out
 }
 
 /// Enumerates real physical block devices from `/sys/block`, maps dm/LVM/LUKS slaves and partitions
@@ -197,6 +329,10 @@ pub fn collect_disks() -> ReportDisk {
     ReportDisk {
         total_bytes,
         used_bytes,
+        read_bps: 0,
+        write_bps: 0,
+        read_bytes_delta: 0,
+        write_bytes_delta: 0,
         physical_disks: disks,
     }
 }
@@ -550,5 +686,22 @@ mod tests {
         assert_eq!(chips[0].model, "NAND Flash");
         assert_eq!(chips[0].kind, "flash");
         assert_eq!(chips[0].physical_bytes, 70_254_592);
+    }
+
+    #[test]
+    fn parses_proc_diskstats_for_physical_devices_only() {
+        let sample = "\
+ 259       0 nvme0n1 1000 10 20480 500 2000 20 40960 800 0 100 1300 0 0 0 0
+ 259       1 nvme0n1p1 900 10 18000 450 1900 20 38000 700 0 90 1150 0 0 0 0
+   8       0 sda 50 0 1024 10 100 0 2048 20 0 5 30
+   7       0 loop0 10 0 200 1 0 0 0 0 0 0 1
+";
+        let allowed: HashSet<&str> = ["nvme0n1", "sda"].into_iter().collect();
+        let parsed = parse_diskstats(sample, &allowed);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get("nvme0n1"), Some(&(20480, 40960)));
+        assert_eq!(parsed.get("sda"), Some(&(1024, 2048)));
+        assert!(!parsed.contains_key("nvme0n1p1"));
+        assert!(!parsed.contains_key("loop0"));
     }
 }

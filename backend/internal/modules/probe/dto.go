@@ -7,11 +7,16 @@ import "time"
 type PhysicalDisk struct {
 	Device        string   `json:"device"`
 	Model         string   `json:"model"`
-	Kind          string   `json:"kind" tstype:"'nvme' | 'ssd' | 'hdd' | 'virtio' | 'other'"`
+	Kind          string   `json:"kind" tstype:"'nvme' | 'ssd' | 'hdd' | 'virtio' | 'flash' | 'other'"`
 	PhysicalBytes int64    `json:"physical_bytes"`
 	FSTotalBytes  int64    `json:"fs_total_bytes"`
 	FSUsedBytes   int64    `json:"fs_used_bytes"`
 	TempC         *float64 `json:"temp_c,omitempty"`
+}
+
+type DiskUsageSnapshot struct {
+	UsedBytes  int64 `json:"used_bytes"`
+	TotalBytes int64 `json:"total_bytes"`
 }
 
 type SensorTempReading struct {
@@ -65,9 +70,13 @@ type ReportMemory struct {
 }
 
 type ReportDisk struct {
-	TotalBytes    int64          `json:"total_bytes"`
-	UsedBytes     int64          `json:"used_bytes"`
-	PhysicalDisks []PhysicalDisk `json:"physical_disks,omitempty"`
+	TotalBytes      int64          `json:"total_bytes"`
+	UsedBytes       int64          `json:"used_bytes"`
+	ReadBps         int64          `json:"read_bps,omitempty"`
+	WriteBps        int64          `json:"write_bps,omitempty"`
+	ReadBytesDelta  int64          `json:"read_bytes_delta,omitempty"`
+	WriteBytesDelta int64          `json:"write_bytes_delta,omitempty"`
+	PhysicalDisks   []PhysicalDisk `json:"physical_disks,omitempty"`
 }
 
 type ReportNetwork struct {
@@ -141,6 +150,8 @@ type NodeLiveStats struct {
 	MemTotalBytes  int64      `json:"mem_total_bytes"`
 	DiskUsedBytes  int64      `json:"disk_used_bytes"`
 	DiskTotalBytes int64      `json:"disk_total_bytes"`
+	DiskReadBps    int64      `json:"disk_read_bps"`
+	DiskWriteBps   int64      `json:"disk_write_bps"`
 	RxBps          int64      `json:"rx_bps"`
 	TxBps          int64      `json:"tx_bps"`
 	TotalRxBytes   int64      `json:"total_rx_bytes"`
@@ -153,6 +164,7 @@ type NodeLiveStats struct {
 type NodeCapabilities struct {
 	HasTempSensor  bool `json:"has_temp_sensor"`
 	HasPowerSensor bool `json:"has_power_sensor"`
+	HasDiskIO      bool `json:"has_disk_io"`
 }
 
 type NodeSummaryView struct {
@@ -229,8 +241,10 @@ type ProbeStreamEvent struct {
 // --- History Time-Series DTOs ---
 
 type HistoryTrafficTotals struct {
-	RxBytesDelta int64 `json:"rx_bytes_delta"`
-	TxBytesDelta int64 `json:"tx_bytes_delta"`
+	RxBytesDelta        int64 `json:"rx_bytes_delta"`
+	TxBytesDelta        int64 `json:"tx_bytes_delta"`
+	DiskReadBytesDelta  int64 `json:"disk_read_bytes_delta"`
+	DiskWriteBytesDelta int64 `json:"disk_write_bytes_delta"`
 }
 
 type HistorySensorKeys struct {
@@ -239,30 +253,39 @@ type HistorySensorKeys struct {
 }
 
 type HistoryPoint struct {
-	TS              time.Time          `json:"ts"`
-	CPUPctAvg       float64            `json:"cpu_pct_avg"`
-	CPUPctMax       float64            `json:"cpu_pct_max"`
-	Load1           float64            `json:"load_1"`
-	Load5           float64            `json:"load_5"`
-	Load15          float64            `json:"load_15"`
-	MemUsedBytes    int64              `json:"mem_used_bytes"`
-	MemTotalBytes   int64              `json:"mem_total_bytes"`
-	DiskUsedBytes   int64              `json:"disk_used_bytes"`
-	DiskTotalBytes  int64              `json:"disk_total_bytes"`
-	NetRxBpsAvg     int64              `json:"net_rx_bps_avg"`
-	NetRxBpsP95     int64              `json:"net_rx_bps_p95"`
-	NetRxBpsMax     int64              `json:"net_rx_bps_max"`
-	NetTxBpsAvg     int64              `json:"net_tx_bps_avg"`
-	NetTxBpsP95     int64              `json:"net_tx_bps_p95"`
-	NetTxBpsMax     int64              `json:"net_tx_bps_max"`
-	NetRxBytesDelta int64              `json:"net_rx_bytes_delta"`
-	NetTxBytesDelta int64              `json:"net_tx_bytes_delta"`
-	TempCAvg        *float64           `json:"temp_c_avg,omitempty"`
-	TempCMax        *float64           `json:"temp_c_max,omitempty"`
-	PowerWAvg       *float64           `json:"power_w_avg,omitempty"`
-	PowerWMax       *float64           `json:"power_w_max,omitempty"`
-	Temps           map[string]float64 `json:"temps,omitempty"`
-	Powers          map[string]float64 `json:"powers,omitempty"`
+	TS                  time.Time                    `json:"ts"`
+	CPUPctAvg           float64                      `json:"cpu_pct_avg"`
+	CPUPctMax           float64                      `json:"cpu_pct_max"`
+	Load1               float64                      `json:"load_1"`
+	Load5               float64                      `json:"load_5"`
+	Load15              float64                      `json:"load_15"`
+	MemUsedBytes        int64                        `json:"mem_used_bytes"`
+	MemTotalBytes       int64                        `json:"mem_total_bytes"`
+	DiskUsedBytes       int64                        `json:"disk_used_bytes"`
+	DiskTotalBytes      int64                        `json:"disk_total_bytes"`
+	DiskReadBpsAvg      int64                        `json:"disk_read_bps_avg"`
+	DiskReadBpsP95      int64                        `json:"disk_read_bps_p95"`
+	DiskReadBpsMax      int64                        `json:"disk_read_bps_max"`
+	DiskWriteBpsAvg     int64                        `json:"disk_write_bps_avg"`
+	DiskWriteBpsP95     int64                        `json:"disk_write_bps_p95"`
+	DiskWriteBpsMax     int64                        `json:"disk_write_bps_max"`
+	DiskReadBytesDelta  int64                        `json:"disk_read_bytes_delta"`
+	DiskWriteBytesDelta int64                        `json:"disk_write_bytes_delta"`
+	NetRxBpsAvg         int64                        `json:"net_rx_bps_avg"`
+	NetRxBpsP95         int64                        `json:"net_rx_bps_p95"`
+	NetRxBpsMax         int64                        `json:"net_rx_bps_max"`
+	NetTxBpsAvg         int64                        `json:"net_tx_bps_avg"`
+	NetTxBpsP95         int64                        `json:"net_tx_bps_p95"`
+	NetTxBpsMax         int64                        `json:"net_tx_bps_max"`
+	NetRxBytesDelta     int64                        `json:"net_rx_bytes_delta"`
+	NetTxBytesDelta     int64                        `json:"net_tx_bytes_delta"`
+	TempCAvg            *float64                     `json:"temp_c_avg,omitempty"`
+	TempCMax            *float64                     `json:"temp_c_max,omitempty"`
+	PowerWAvg           *float64                     `json:"power_w_avg,omitempty"`
+	PowerWMax           *float64                     `json:"power_w_max,omitempty"`
+	Temps               map[string]float64           `json:"temps,omitempty"`
+	Powers              map[string]float64           `json:"powers,omitempty"`
+	Disks               map[string]DiskUsageSnapshot `json:"disks,omitempty"`
 }
 
 type NodeHistoryResponse struct {
@@ -273,5 +296,6 @@ type NodeHistoryResponse struct {
 	Timezone    string               `json:"timezone"`
 	Totals      HistoryTrafficTotals `json:"totals"`
 	SensorKeys  HistorySensorKeys    `json:"sensor_keys"`
+	DiskKeys    []string             `json:"disk_keys"`
 	Points      []HistoryPoint       `json:"points"`
 }
