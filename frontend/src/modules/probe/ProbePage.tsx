@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -8,6 +8,7 @@ import {
   ArrowUpDown,
   Clock,
   Cpu,
+  GripVertical,
   HardDrive,
   MemoryStick,
   Plus,
@@ -17,10 +18,14 @@ import {
   Zap,
 } from 'lucide-react';
 import { Tooltip } from '@/components/Tooltip';
+import { useToast } from '@/components/Toast';
 import { coreApi } from '@/core/api';
+import { useIsTouchDevice } from '@/core/responsive';
+import { renderDragOverlay, useLiveReorder, useSerialReorder } from '@/core/useLiveReorder';
 import {
   probeApi,
   subscribeProbeStream,
+  type NodeSummaryView,
   type NodesListResponse,
   type ProbeStreamEvent,
 } from './api';
@@ -62,9 +67,28 @@ function usageTone(pct: number): 'sky' | 'amber' | 'red' {
   return 'sky';
 }
 
+type DraggableProbeNode = NodeSummaryView & { id: string };
+
+function sortNodesByIds(nodes: NodeSummaryView[], ids: string[]): NodeSummaryView[] {
+  const orderMap = new Map<string, number>(ids.map((id, idx) => [id, idx]));
+  return [...nodes]
+    .map((n) => (orderMap.has(n.node_id) ? { ...n, sort_order: orderMap.get(n.node_id)! } : n))
+    .sort((a, b) => {
+      const oa = orderMap.get(a.node_id);
+      const ob = orderMap.get(b.node_id);
+      if (oa !== undefined && ob !== undefined) return oa - ob;
+      if (oa !== undefined) return -1;
+      if (ob !== undefined) return 1;
+      return a.sort_order - b.sort_order;
+    });
+}
+
 export default function ProbePage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const { showToast } = useToast();
+  const isTouch = useIsTouchDevice();
+  const pendingOrderRef = useRef<string[] | null>(null);
 
   const [sseConnected, setSseConnected] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -85,19 +109,52 @@ export default function ProbePage() {
       onStatusChange: setSseConnected,
       onEvent: (ev: ProbeStreamEvent) => {
         if ((ev.type === 'snapshot' || ev.type === 'tick') && ev.summary && ev.nodes) {
+          const pending = pendingOrderRef.current;
           qc.setQueryData<NodesListResponse>(['probe', 'nodes'], {
             summary: ev.summary,
-            nodes: ev.nodes,
+            nodes: pending ? sortNodesByIds(ev.nodes, pending) : ev.nodes,
           });
           return;
         }
-        if (ev.type === 'node_upserted' || ev.type === 'node_deleted' || ev.type === 'nodes_reordered') {
+        if (ev.type === 'nodes_reordered') {
+          if (!pendingOrderRef.current) {
+            void qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
+          }
+          return;
+        }
+        if (ev.type === 'node_upserted' || ev.type === 'node_deleted') {
           void qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
         }
       },
     });
     return unsubscribe;
   }, [qc]);
+
+  const handleReorder = useSerialReorder<string>(
+    (ids: string[]) => probeApi.reorderNodes(ids),
+    {
+      onOptimistic: (ids) => {
+        pendingOrderRef.current = ids;
+        void qc.cancelQueries({ queryKey: ['probe', 'nodes'] });
+        qc.setQueryData<NodesListResponse>(['probe', 'nodes'], (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            nodes: sortNodesByIds(prev.nodes, ids),
+          };
+        });
+      },
+      onError: (err) => {
+        pendingOrderRef.current = null;
+        showToast(err.message || '更新节点排序失败', 'error');
+        void qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
+      },
+      onDrained: () => {
+        pendingOrderRef.current = null;
+        void qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
+      },
+    },
+  );
 
   const createMut = useMutation({
     mutationFn: async (v: { name: string; autoCreateKey: boolean }) => {
@@ -130,6 +187,199 @@ export default function ProbePage() {
 
   const summary = data?.summary;
   const nodes = data?.nodes ?? [];
+  const draggableNodes = useMemo<DraggableProbeNode[]>(
+    () => nodes.map((n) => ({ ...n, id: n.node_id })),
+    [nodes],
+  );
+  const canDrag = !isTouch;
+
+  const reorder = useLiveReorder<DraggableProbeNode, string>({
+    items: draggableNodes,
+    enabled: canDrag,
+    layout: 'grid',
+    onCommit: handleReorder,
+  });
+
+  const renderNodeCardBody = (node: DraggableProbeNode, isOverlay = false) => {
+    const flagCode = resolveFlagCode(node.location);
+    const locTooltip = formatLocationLabel(node.location);
+    const cpuPct = node.online ? node.stats.cpu_usage_pct : 0;
+    const memPct = node.online
+      ? formatPercent(node.stats.mem_used_bytes, node.stats.mem_total_bytes)
+      : 0;
+    const diskPct = formatPercent(node.stats.disk_used_bytes, node.stats.disk_total_bytes);
+
+    return (
+      <>
+        <div>
+          {/* Card Header: Drag Handle + Status Dot + Flag Icon + Node Name + IP Stack Badges */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {canDrag && (
+                <Tooltip content="拖拽调整顺序" disabled={isOverlay || reorder.isDragging}>
+                  <div
+                    data-drag-handle="true"
+                    className={`-ml-1 shrink-0 text-zinc-300 hover:text-zinc-500 ${
+                      isOverlay ? 'cursor-grabbing text-sky-500' : 'cursor-grab active:cursor-grabbing'
+                    }`}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <GripVertical className="h-4 w-4" />
+                  </div>
+                </Tooltip>
+              )}
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  node.online ? 'bg-emerald-500' : 'bg-zinc-300'
+                }`}
+              />
+              <span className="inline-flex shrink-0 items-center" title={locTooltip}>
+                <FlagIcon location={node.location} />
+              </span>
+              <h2 className="truncate text-sm font-semibold text-zinc-800">{node.name}</h2>
+              {flagCode === 'LAN' && (
+                <span className="text-[11px] text-zinc-400 shrink-0">局域网</span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {node.location.has_ipv4 && (
+                <span className="rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700">
+                  v4
+                </span>
+              )}
+              {node.location.has_ipv6 && (
+                <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
+                  v6
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* OS Logo + OS Name (Komari style) & Optional Whole-Machine Temp / Power */}
+          <div className="mt-2.5 flex items-center justify-between gap-2 text-xs text-zinc-500">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <OsIcon distro={node.system.os_distro} />
+              <span className="truncate" title={node.system.os_distro}>
+                {formatShortOs(node.system.os_distro)}
+              </span>
+              {node.system.arch && (
+                <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                  {node.system.arch}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+              {node.online && node.stats.cpu_temp_c !== undefined && (
+                <span className="inline-flex items-center gap-0.5 text-amber-600" title="整机参考温度">
+                  <Thermometer className="h-3 w-3" />
+                  {node.stats.cpu_temp_c.toFixed(1)}°C
+                </span>
+              )}
+              {node.online && node.stats.power_total_w !== undefined && (
+                <span className="inline-flex items-center gap-0.5 text-sky-600" title="整机功耗">
+                  <Zap className="h-3 w-3" />
+                  {node.stats.power_total_w.toFixed(1)}W
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Resource Bars: CPU / Physical RAM / Physical Disk */}
+          <div className="mt-3 space-y-2.5">
+            <div>
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1 text-zinc-500">
+                  <Cpu className="h-3.5 w-3.5 text-zinc-400" />
+                  CPU
+                </span>
+                {node.online ? (
+                  <span className="font-mono text-zinc-700">
+                    {cpuPct.toFixed(1)}%
+                    <span className="ml-1.5 text-[11px] text-zinc-400">
+                      Load {node.stats.load_1.toFixed(2)}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="text-zinc-400">离线</span>
+                )}
+              </div>
+              <ProgressBar percent={cpuPct} tone={usageTone(cpuPct)} />
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1 text-zinc-500">
+                  <MemoryStick className="h-3.5 w-3.5 text-zinc-400" />
+                  内存
+                </span>
+                <span className="font-mono text-zinc-700">
+                  {node.online ? formatBytes(node.stats.mem_used_bytes) : '—'}
+                  <span className="text-zinc-400">
+                    {' '}
+                    / {formatBytes(node.stats.mem_total_bytes)}
+                  </span>
+                </span>
+              </div>
+              <ProgressBar percent={memPct} tone={usageTone(memPct)} />
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1 text-zinc-500">
+                  <HardDrive className="h-3.5 w-3.5 text-zinc-400" />
+                  磁盘
+                  {node.system.physical_disk_count > 1 && (
+                    <span className="text-[10px] text-zinc-400">
+                      ({node.system.physical_disk_count}盘)
+                    </span>
+                  )}
+                </span>
+                <span className="font-mono text-zinc-700">
+                  {formatDiskBytes(node.stats.disk_used_bytes)}
+                  <span className="text-zinc-400">
+                    {' '}
+                    / {formatDiskBytes(node.stats.disk_total_bytes)}
+                  </span>
+                </span>
+              </div>
+              <ProgressBar percent={diskPct} tone={usageTone(diskPct)} />
+            </div>
+          </div>
+        </div>
+
+        {/* Network Speed + Total Traffic Footer */}
+        <div className="mt-4 border-t border-zinc-100 pt-3 flex items-center justify-between gap-2 text-[11px]">
+          <div className="space-y-0.5 font-mono">
+            <div className="flex items-center gap-2 text-zinc-700">
+              <Wifi className="h-3 w-3 text-zinc-400" />
+              <span className="text-emerald-600">
+                ↓ {node.online ? formatBps(node.stats.rx_bps) : '0 B/s'}
+              </span>
+              <span className="text-sky-600">
+                ↑ {node.online ? formatBps(node.stats.tx_bps) : '0 B/s'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-zinc-400" title="累计网络流量">
+              <ArrowUpDown className="h-3 w-3 shrink-0 text-zinc-400" />
+              <span>↓ {formatBytes(node.stats.total_rx_bytes)}</span>
+              <span>↑ {formatBytes(node.stats.total_tx_bytes)}</span>
+            </div>
+          </div>
+          <div
+            className="inline-flex shrink-0 items-center gap-1 text-right text-zinc-400 tabular-nums"
+            title={node.online ? '已连续运行时间' : '最近上报时间'}
+          >
+            <Clock className="h-3 w-3 shrink-0 text-zinc-400" />
+            <span>
+              {node.online ? formatUptime(node.uptime_seconds) : formatRelativeSeen(node.last_seen_at)}
+            </span>
+          </div>
+        </div>
+      </>
+    );
+  };
 
   return (
     <div className="space-y-5">
@@ -243,187 +493,46 @@ export default function ProbePage() {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {nodes.map((node) => {
-            const flagCode = resolveFlagCode(node.location);
-            const locTooltip = formatLocationLabel(node.location);
-            const cpuPct = node.online ? node.stats.cpu_usage_pct : 0;
-            const memPct = node.online
-              ? formatPercent(node.stats.mem_used_bytes, node.stats.mem_total_bytes)
-              : 0;
-            const diskPct = formatPercent(node.stats.disk_used_bytes, node.stats.disk_total_bytes);
-
-            return (
-              <div
-                key={node.node_id}
-                role="button"
-                tabIndex={0}
-                onClick={() => navigate(`/probe/${encodeURIComponent(node.node_id)}`)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    navigate(`/probe/${encodeURIComponent(node.node_id)}`);
-                  }
-                }}
-                className="yd-card-interactive flex flex-col justify-between p-4 text-left"
-              >
-                <div>
-                  {/* Card Header: Status Dot + Flag Icon (no redundant country name) + Node Name + IP Stack Badges */}
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          node.online ? 'bg-emerald-500' : 'bg-zinc-300'
-                        }`}
-                      />
-                      <span className="inline-flex shrink-0 items-center" title={locTooltip}>
-                        <FlagIcon location={node.location} />
-                      </span>
-                      <h2 className="truncate text-sm font-semibold text-zinc-800">{node.name}</h2>
-                      {flagCode === 'LAN' && (
-                        <span className="text-[11px] text-zinc-400 shrink-0">局域网</span>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      {node.location.has_ipv4 && (
-                        <span className="rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700">
-                          v4
-                        </span>
-                      )}
-                      {node.location.has_ipv6 && (
-                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
-                          v6
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* OS Logo + OS Name (Komari style) & Optional Whole-Machine Temp / Power */}
-                  <div className="mt-2.5 flex items-center justify-between gap-2 text-xs text-zinc-500">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <OsIcon distro={node.system.os_distro} />
-                      <span className="truncate" title={node.system.os_distro}>
-                        {formatShortOs(node.system.os_distro)}
-                      </span>
-                      {node.system.arch && (
-                        <span className="shrink-0 font-mono text-[11px] text-zinc-400">
-                          {node.system.arch}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
-                      {node.online && node.stats.cpu_temp_c !== undefined && (
-                        <span className="inline-flex items-center gap-0.5 text-amber-600" title="整机参考温度">
-                          <Thermometer className="h-3 w-3" />
-                          {node.stats.cpu_temp_c.toFixed(1)}°C
-                        </span>
-                      )}
-                      {node.online && node.stats.power_total_w !== undefined && (
-                        <span className="inline-flex items-center gap-0.5 text-sky-600" title="整机功耗">
-                          <Zap className="h-3 w-3" />
-                          {node.stats.power_total_w.toFixed(1)}W
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Resource Bars: CPU / Physical RAM / Physical Disk */}
-                  <div className="mt-3 space-y-2.5">
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <span className="inline-flex items-center gap-1 text-zinc-500">
-                          <Cpu className="h-3.5 w-3.5 text-zinc-400" />
-                          CPU
-                        </span>
-                        {node.online ? (
-                          <span className="font-mono text-zinc-700">
-                            {cpuPct.toFixed(1)}%
-                            <span className="ml-1.5 text-[11px] text-zinc-400">
-                              Load {node.stats.load_1.toFixed(2)}
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="text-zinc-400">离线</span>
-                        )}
-                      </div>
-                      <ProgressBar percent={cpuPct} tone={usageTone(cpuPct)} />
-                    </div>
-
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <span className="inline-flex items-center gap-1 text-zinc-500">
-                          <MemoryStick className="h-3.5 w-3.5 text-zinc-400" />
-                          内存
-                        </span>
-                        <span className="font-mono text-zinc-700">
-                          {node.online ? formatBytes(node.stats.mem_used_bytes) : '—'}
-                          <span className="text-zinc-400">
-                            {' '}
-                            / {formatBytes(node.stats.mem_total_bytes)}
-                          </span>
-                        </span>
-                      </div>
-                      <ProgressBar percent={memPct} tone={usageTone(memPct)} />
-                    </div>
-
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <span className="inline-flex items-center gap-1 text-zinc-500">
-                          <HardDrive className="h-3.5 w-3.5 text-zinc-400" />
-                          磁盘
-                          {node.system.physical_disk_count > 1 && (
-                            <span className="text-[10px] text-zinc-400">
-                              ({node.system.physical_disk_count}盘)
-                            </span>
-                          )}
-                        </span>
-                        <span className="font-mono text-zinc-700">
-                          {formatDiskBytes(node.stats.disk_used_bytes)}
-                          <span className="text-zinc-400">
-                            {' '}
-                            / {formatDiskBytes(node.stats.disk_total_bytes)}
-                          </span>
-                        </span>
-                      </div>
-                      <ProgressBar percent={diskPct} tone={usageTone(diskPct)} />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Network Speed + Total Traffic Footer */}
-                <div className="mt-4 border-t border-zinc-100 pt-3 flex items-center justify-between gap-2 text-[11px]">
-                  <div className="space-y-0.5 font-mono">
-                    <div className="flex items-center gap-2 text-zinc-700">
-                      <Wifi className="h-3 w-3 text-zinc-400" />
-                      <span className="text-emerald-600">
-                        ↓ {node.online ? formatBps(node.stats.rx_bps) : '0 B/s'}
-                      </span>
-                      <span className="text-sky-600">
-                        ↑ {node.online ? formatBps(node.stats.tx_bps) : '0 B/s'}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 text-zinc-400" title="累计网络流量">
-                      <ArrowUpDown className="h-3 w-3 shrink-0 text-zinc-400" />
-                      <span>↓ {formatBytes(node.stats.total_rx_bytes)}</span>
-                      <span>↑ {formatBytes(node.stats.total_tx_bytes)}</span>
-                    </div>
-                  </div>
+        <>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {reorder.orderedItems.map((node) => {
+              const isPlaceholder = reorder.activeId === node.id;
+              return (
+                <div
+                  key={node.id}
+                  {...reorder.getItemProps(node)}
+                  tabIndex={0}
+                  onClick={() => navigate(`/probe/${encodeURIComponent(node.node_id)}`)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      navigate(`/probe/${encodeURIComponent(node.node_id)}`);
+                    }
+                  }}
+                  className={`relative flex flex-col justify-between p-4 text-left ${
+                    isPlaceholder
+                      ? 'rounded-xl border-2 border-dashed border-sky-300 bg-sky-50/50 shadow-none'
+                      : `${reorder.isDragging ? 'yd-card' : 'yd-card-interactive'} cursor-pointer`
+                  }`}
+                >
                   <div
-                    className="inline-flex shrink-0 items-center gap-1 text-right text-zinc-400 tabular-nums"
-                    title={node.online ? '已连续运行时间' : '最近上报时间'}
+                    className={`flex flex-1 flex-col justify-between ${
+                      isPlaceholder ? 'pointer-events-none select-none opacity-20' : ''
+                    }`}
                   >
-                    <Clock className="h-3 w-3 shrink-0 text-zinc-400" />
-                    <span>
-                      {node.online ? formatUptime(node.uptime_seconds) : formatRelativeSeen(node.last_seen_at)}
-                    </span>
+                    {renderNodeCardBody(node)}
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+
+          {renderDragOverlay(reorder.overlay, reorder.overlayRef, (node) => (
+            <div className="flex h-full flex-col justify-between rounded-xl border border-sky-300 bg-white p-4 text-left shadow-[0_14px_34px_rgba(14,165,233,0.18)] ring-2 ring-sky-200/80 scale-[1.015]">
+              {renderNodeCardBody(node, true)}
+            </div>
+          ))}
+        </>
       )}
 
       {/* Modals for node creation -> immediate install */}
