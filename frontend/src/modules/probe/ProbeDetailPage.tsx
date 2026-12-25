@@ -8,7 +8,6 @@ import {
   ComposedChart,
   Legend,
   Line,
-  LineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -100,8 +99,76 @@ function computePresetDates(range: HistoryRange, tz: string): { start: string; e
 const SENSOR_COLORS = ['#0ea5e9', '#f59e0b', '#10b981', '#8b5cf6', '#ef4444', '#ec4899', '#14b8a6'];
 const TEMP_COLORS = ['#f59e0b', '#ef4444', '#ec4899', '#f97316', '#eab308', '#d946ef'];
 const POWER_COLORS = ['#0284c7', '#6366f1', '#14b8a6', '#8b5cf6', '#0ea5e9', '#10b981'];
-const DISK_COLORS = ['#6366f1', '#10b981', '#0ea5e9', '#f59e0b', '#ec4899', '#14b8a6', '#8b5cf6'];
+const DISK_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6'];
 const EMPTY_KEYS: string[] = [];
+
+const CPU_TEMP_KEY_RE = /^(cpu|k10temp|zenpower|coretemp|soc_thermal|cpu_thermal|x86_pkg|tsens)(\d*)(?:_(.+))?$/i;
+const GPU_TEMP_KEY_RE = /^(gpu|amdgpu|nouveau|nvidia|xe|i915)(\d*)(?:_(.+))?$/i;
+const CPU_POWER_KEY_RE = /^(cpu(\d*)_power|rapl_package_(\d+)|rapl_.*|zenpower(\d*)_.*|k10temp(\d*)_.*)$/i;
+const GPU_POWER_KEY_RE = /^(gpu|amdgpu|nouveau|nvidia|xe|i915)(\d*)(?:_(.+))?$/i;
+
+/**
+ * Whitelists ONLY CPU and GPU temperature sensors (dropping disks, NICs, Wi-Fi, etc.),
+ * collapsing multi-channel keys (e.g. amdgpu_edge/junction/mem, k10temp_tctl, cpu) into
+ * canonical `cpu` / `gpu` keys so historical and live series seamlessly merge.
+ */
+function normalizeTempKey(key: string): { key: string; priority: number } | null {
+  const cm = CPU_TEMP_KEY_RE.exec(key);
+  if (cm) {
+    const prefix = cm[1].toLowerCase();
+    const inst = cm[2] && prefix !== 'tsens' ? cm[2] : '';
+    const channel = (cm[3] || '').toLowerCase();
+    let priority = 70;
+    if (prefix === 'cpu' && !channel) priority = 100;
+    else if (channel.includes('tdie')) priority = 98;
+    else if (channel.includes('tctl') || channel.includes('package')) priority = 95;
+    return { key: `cpu${inst}`, priority };
+  }
+  const gm = GPU_TEMP_KEY_RE.exec(key);
+  if (gm) {
+    const inst = gm[2] || '';
+    const channel = (gm[3] || '').toLowerCase();
+    let priority = 60;
+    if (!channel || channel === 'edge') priority = 100;
+    else if (channel === 'junction' || channel === 'hotspot') priority = 80;
+    else if (channel === 'mem' || channel === 'memory') priority = 40;
+    return { key: `gpu${inst}`, priority };
+  }
+  return null;
+}
+
+/**
+ * Whitelists ONLY CPU and GPU power sensors and normalizes historical/new keys to `cpu` / `gpu`.
+ */
+function normalizePowerKey(key: string): { key: string; priority: number } | null {
+  const gm = GPU_POWER_KEY_RE.exec(key);
+  if (gm) {
+    const inst = gm[2] || '';
+    const channel = (gm[3] || '').toLowerCase();
+    const priority = channel === 'power' || channel === 'ppt' ? 100 : 80;
+    return { key: `gpu${inst}`, priority };
+  }
+  const cm = CPU_POWER_KEY_RE.exec(key);
+  if (cm) {
+    const rawInst = cm[2] || (cm[3] && cm[3] !== '0' ? cm[3] : '') || cm[4] || cm[5] || '';
+    const priority = key.toLowerCase().startsWith('cpu') ? 100 : 90;
+    return { key: `cpu${rawInst}`, priority };
+  }
+  return null;
+}
+
+function formatSensorDisplayName(key: string, kind: 'temp' | 'power'): string {
+  const suffix = kind === 'temp' ? '温度' : '功耗';
+  const cpuMatch = /^cpu(\d*)$/i.exec(key);
+  if (cpuMatch) {
+    return cpuMatch[1] ? `CPU ${cpuMatch[1]} ${suffix}` : `CPU ${suffix}`;
+  }
+  const gpuMatch = /^gpu(\d*)$/i.exec(key);
+  if (gpuMatch) {
+    return gpuMatch[1] ? `GPU ${gpuMatch[1]} ${suffix}` : `GPU ${suffix}`;
+  }
+  return key;
+}
 
 function formatChartTick(iso: string, granularity: string, tz: string): string {
   const d = new Date(iso);
@@ -401,24 +468,58 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
     return buildByteAxis(minV, maxV, 1024, BINARY_UNITS, true, minSpan, memTotalBytes || undefined);
   }, [chartRows, memTotalBytes]);
 
-  // Disk space tight dynamic byte axis (decimal GB/TB/MB, per-disk or aggregate fallback)
+  // Order disks largest-first so the stacked rainbow bands have a stable base
+  const orderedDiskKeys = useMemo(() => {
+    if (diskKeys.length <= 1) return diskKeys;
+    const latest = new Map<string, number>();
+    for (let i = chartRows.length - 1; i >= 0; i--) {
+      const row = chartRows[i];
+      for (const k of diskKeys) {
+        if (!latest.has(k)) {
+          const u = row[`d_${k}`];
+          if (typeof u === 'number' && Number.isFinite(u)) {
+            latest.set(k, u);
+          }
+        }
+      }
+      if (latest.size === diskKeys.length) break;
+    }
+    return [...diskKeys].sort((a, b) => (latest.get(b) ?? 0) - (latest.get(a) ?? 0));
+  }, [chartRows, diskKeys]);
+
+  // Disk space byte axis: 0-based for multi-disk rainbow stack (preserves exact share proportions),
+  // tight dynamic floor for single-disk view so subtle growth stays clearly visible.
   const diskSpaceAxis = useMemo(() => {
+    const isStackedMulti = orderedDiskKeys.length > 1;
     let minV = Number.POSITIVE_INFINITY;
     let maxV = 0;
-    const keys = diskKeys.length > 0 ? diskKeys.map((k) => `d_${k}`) : ['diskUsedBytes'];
     for (const r of chartRows) {
-      for (const k of keys) {
-        const v = r[k];
-        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
+      let totalUsed = typeof r.diskUsedBytes === 'number' && Number.isFinite(r.diskUsedBytes) ? r.diskUsedBytes : 0;
+      if (isStackedMulti) {
+        let sum = 0;
+        for (const k of orderedDiskKeys) {
+          const u = r[`d_${k}`];
+          if (typeof u === 'number' && Number.isFinite(u) && u > 0) sum += u;
         }
+        if (sum > totalUsed) totalUsed = sum;
+      }
+      if (totalUsed >= 0) {
+        if (totalUsed < minV) minV = totalUsed;
+        if (totalUsed > maxV) maxV = totalUsed;
       }
     }
     if (!Number.isFinite(minV)) minV = 0;
     const minSpan = Math.max(1_000_000, maxV * 0.005);
-    return buildByteAxis(minV, maxV, 1000, DECIMAL_UNITS, true, minSpan);
-  }, [chartRows, diskKeys]);
+    return buildByteAxis(
+      isStackedMulti ? 0 : minV,
+      maxV,
+      1000,
+      DECIMAL_UNITS,
+      !isStackedMulti,
+      minSpan,
+      diskTotalBytes || undefined,
+    );
+  }, [chartRows, orderedDiskKeys, diskTotalBytes]);
 
   // Net disk space delta over the displayed time window
   const diskSpaceDelta = useMemo(() => {
@@ -634,7 +735,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 3. Disk Space History (independent, per-disk actual capacity, no %) */}
+      {/* 3. Disk Space History (stacked rainbow AreaChart: top edge = total usage, bands = per-disk share) */}
       <div className="yd-card p-4">
         <div className="mb-3 flex items-center justify-between gap-2">
           <span className="text-sm font-semibold text-zinc-800">磁盘空间历史</span>
@@ -659,7 +760,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={chartRows} margin={CHART_MARGIN}>
+            <AreaChart data={chartRows} margin={CHART_MARGIN}>
               <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
               <XAxis
                 dataKey="label"
@@ -679,48 +780,108 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 width={74}
               />
               <Tooltip
-                labelFormatter={tooltipLabelFormatter}
-                formatter={(val, name, item) => {
-                  const used = Number(val ?? 0);
-                  const row = item?.payload as ChartRow | undefined;
-                  const keyStr = String(item?.dataKey ?? '');
-                  const totalKey = keyStr.startsWith('d_') ? `dt_${keyStr.slice(2)}` : 'diskTotalBytes';
-                  const total = Number(row?.[totalKey] ?? 0);
-                  return [
-                    total > 0 ? `${formatDiskBytes(used)} / ${formatDiskBytes(total)}` : formatDiskBytes(used),
-                    name,
-                  ];
+                content={({ active, payload }) => {
+                  if (!active || !payload || payload.length === 0) return null;
+                  const row = payload[0]?.payload as ChartRow | undefined;
+                  if (!row) return null;
+                  const total =
+                    typeof row.diskTotalBytes === 'number' && row.diskTotalBytes > 0
+                      ? row.diskTotalBytes
+                      : diskTotalBytes;
+                  const perDisk = orderedDiskKeys
+                    .map((k, idx) => {
+                      const du = row[`d_${k}`];
+                      if (typeof du !== 'number' || !Number.isFinite(du)) return null;
+                      return {
+                        device: k,
+                        used: du,
+                        color: DISK_COLORS[idx % DISK_COLORS.length],
+                      };
+                    })
+                    .filter((x): x is { device: string; used: number; color: string } => x !== null);
+                  const sumDiskUsed = perDisk.reduce((acc, it) => acc + Math.max(0, it.used), 0);
+                  const used =
+                    sumDiskUsed > 0
+                      ? sumDiskUsed
+                      : typeof row.diskUsedBytes === 'number'
+                        ? row.diskUsedBytes
+                        : 0;
+
+                  return (
+                    <div className="rounded-[10px] border border-zinc-200 bg-white px-3 py-2 text-xs shadow-[0_4px_12px_rgba(0,0,0,0.06)] space-y-1.5">
+                      <div className="text-zinc-500">
+                        {typeof row.ts === 'string' ? formatTooltipTime(row.ts, tz) : ''}
+                      </div>
+                      <div className="flex items-center justify-between gap-4 font-mono">
+                        <span className="font-sans text-zinc-600">总已用</span>
+                        <span className="font-medium text-zinc-900">
+                          {total > 0
+                            ? `${formatDiskBytes(used)} / ${formatDiskBytes(total)}`
+                            : formatDiskBytes(used)}
+                        </span>
+                      </div>
+                      {perDisk.length > 0 && (
+                        <div className="border-t border-zinc-100 pt-1.5 space-y-1">
+                          {perDisk.map((d) => {
+                            const share = sumDiskUsed > 0 ? (d.used / sumDiskUsed) * 100 : 0;
+                            return (
+                              <div key={d.device} className="flex items-center justify-between gap-4 font-mono">
+                                <span className="inline-flex items-center gap-1.5 text-zinc-600">
+                                  <span
+                                    className="h-2 w-2 shrink-0 rounded-full"
+                                    style={{ backgroundColor: d.color }}
+                                  />
+                                  {d.device}
+                                </span>
+                                <span className="text-zinc-700">
+                                  {formatDiskBytes(d.used)}{' '}
+                                  <span className="text-zinc-400">({share.toFixed(1)}%)</span>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
                 }}
-                contentStyle={TOOLTIP_STYLE}
               />
               <Legend wrapperStyle={{ fontSize: 11 }} />
-              {diskKeys.length > 0 ? (
-                diskKeys.map((k, idx) => (
-                  <Line
-                    key={k}
-                    type="monotone"
-                    dataKey={`d_${k}`}
-                    name={k}
-                    stroke={DISK_COLORS[idx % DISK_COLORS.length]}
-                    strokeWidth={2}
-                    dot={false}
-                    connectNulls
-                    isAnimationActive={false}
-                  />
-                ))
+              {orderedDiskKeys.length > 0 ? (
+                orderedDiskKeys.map((k, idx) => {
+                  const color = DISK_COLORS[idx % DISK_COLORS.length];
+                  return (
+                    <Area
+                      key={k}
+                      type="monotone"
+                      stackId="disk"
+                      dataKey={`d_${k}`}
+                      name={k}
+                      stroke={color}
+                      fill={color}
+                      fillOpacity={0.34}
+                      strokeWidth={1.75}
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
+                  );
+                })
               ) : (
-                <Line
+                <Area
                   type="monotone"
                   dataKey="diskUsedBytes"
-                  name="已用空间"
+                  name="总已用空间"
                   stroke="#6366f1"
+                  fill="#e0e7ff"
+                  fillOpacity={0.35}
                   strokeWidth={2}
                   dot={false}
                   connectNulls
                   isAnimationActive={false}
                 />
               )}
-            </LineChart>
+            </AreaChart>
           </ResponsiveContainer>
         </div>
       </div>
@@ -860,7 +1021,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 6. Merged Hardware Temperature & Power (dual Y-axis, Mijia style) */}
+      {/* 6. Merged Hardware Temperature & Power (dual Y-axis, CPU & GPU only) */}
       {showSensorChart && (
         <div className="yd-card p-4">
           <div className="mb-3 flex items-center justify-between gap-2">
@@ -868,11 +1029,8 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
               {bothTempAndPower
                 ? '硬件温度与功率'
                 : showTempChart
-                  ? '硬件温度 (°C)'
-                  : '硬件功率 (W)'}
-            </span>
-            <span className="text-xs text-zinc-400">
-              {bothTempAndPower ? '左轴 °C · 右轴 W' : showTempChart ? '自动探测传感器' : 'hwmon / RAPL'}
+                  ? '硬件温度'
+                  : '硬件功率'}
             </span>
           </div>
           <div className="h-56">
@@ -937,7 +1095,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                         yAxisId="temp"
                         type="monotone"
                         dataKey={`t_${k}`}
-                        name={k}
+                        name={formatSensorDisplayName(k, 'temp')}
                         stroke={
                           bothTempAndPower
                             ? TEMP_COLORS[idx % TEMP_COLORS.length]
@@ -972,7 +1130,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                         yAxisId="power"
                         type="monotone"
                         dataKey={`p_${k}`}
-                        name={k}
+                        name={formatSensorDisplayName(k, 'power')}
                         stroke={
                           bothTempAndPower
                             ? POWER_COLORS[idx % POWER_COLORS.length]
@@ -1230,13 +1388,25 @@ export default function ProbeDetailPage() {
         powerAvg: p.power_w_avg ?? null,
       };
       if (p.temps) {
-        for (const [k, v] of Object.entries(p.temps)) {
-          row[`t_${k}`] = v;
+        const bestTempPrio: Record<string, number> = {};
+        for (const [rawK, v] of Object.entries(p.temps)) {
+          const norm = normalizeTempKey(rawK);
+          if (!norm) continue;
+          if ((bestTempPrio[norm.key] ?? -1) < norm.priority) {
+            bestTempPrio[norm.key] = norm.priority;
+            row[`t_${norm.key}`] = v;
+          }
         }
       }
       if (p.powers) {
-        for (const [k, v] of Object.entries(p.powers)) {
-          row[`p_${k}`] = v;
+        const bestPowerPrio: Record<string, number> = {};
+        for (const [rawK, v] of Object.entries(p.powers)) {
+          const norm = normalizePowerKey(rawK);
+          if (!norm) continue;
+          if ((bestPowerPrio[norm.key] ?? -1) < norm.priority) {
+            bestPowerPrio[norm.key] = norm.priority;
+            row[`p_${norm.key}`] = v;
+          }
         }
       }
       if (p.disks) {
@@ -1252,6 +1422,32 @@ export default function ProbeDetailPage() {
       return row;
     });
   }, [historyData, tz]);
+
+  const tempKeys = useMemo(() => {
+    const raw = historyData?.sensor_keys.temps ?? EMPTY_KEYS;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const k of raw) {
+      const norm = normalizeTempKey(k);
+      if (!norm || seen.has(norm.key)) continue;
+      seen.add(norm.key);
+      out.push(norm.key);
+    }
+    return out.sort();
+  }, [historyData?.sensor_keys.temps]);
+
+  const powerKeys = useMemo(() => {
+    const raw = historyData?.sensor_keys.powers ?? EMPTY_KEYS;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const k of raw) {
+      const norm = normalizePowerKey(k);
+      if (!norm || seen.has(norm.key)) continue;
+      seen.add(norm.key);
+      out.push(norm.key);
+    }
+    return out.sort();
+  }, [historyData?.sensor_keys.powers]);
 
   if (detailLoading) {
     return <div className="yd-card h-64 animate-pulse bg-zinc-50/70" />;
@@ -1274,8 +1470,6 @@ export default function ProbeDetailPage() {
   const node = detailData.node;
   const locFull = formatLocationLabel(node.location);
   const subRegion = formatRegionWithoutCountry(node.location);
-  const tempKeys = historyData?.sensor_keys.temps ?? EMPTY_KEYS;
-  const powerKeys = historyData?.sensor_keys.powers ?? EMPTY_KEYS;
   const diskKeys = historyData?.disk_keys ?? EMPTY_KEYS;
   const hasDiskIOData =
     (historyData?.totals.disk_read_bytes_delta ?? 0) > 0 ||

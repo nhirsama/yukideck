@@ -55,7 +55,7 @@ impl SensorSampler {
         let mut cpu_temp_c: Option<f64> = None;
         let mut cpu_temp_priority: u8 = 0;
 
-        // 1. Scan /sys/class/hwmon/hwmon* for temperatures and power*_average / power*_input
+        // 1. Scan /sys/class/hwmon/hwmon* for CPU & GPU temperatures and powers only.
         if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
             let mut dirs: Vec<PathBuf> = entries
                 .filter_map(|e| e.ok())
@@ -63,14 +63,29 @@ impl SensorSampler {
                 .collect();
             dirs.sort();
 
-            let mut name_counts: HashMap<String, usize> = HashMap::new();
-            for dir in dirs {
-                let chip = read_trimmed(&dir.join("name")).unwrap_or_else(|| "hwmon".to_string());
-                let idx = name_counts.entry(chip.clone()).or_insert(0);
-                let chip_instance = *idx;
-                *idx += 1;
+            let mut cpu_count: usize = 0;
+            let mut gpu_count: usize = 0;
 
-                // Temperatures (temp1..temp16)
+            for dir in dirs {
+                let chip = read_trimmed(&dir.join("name")).unwrap_or_default();
+                let is_cpu = is_cpu_hwmon_chip(&chip);
+                let is_gpu = is_gpu_hwmon_chip(&chip);
+                if !is_cpu && !is_gpu {
+                    continue;
+                }
+
+                let inst = if is_cpu {
+                    let i = cpu_count;
+                    cpu_count += 1;
+                    i
+                } else {
+                    let i = gpu_count;
+                    gpu_count += 1;
+                    i
+                };
+
+                // Pick a single canonical temperature per CPU/GPU chip.
+                let mut best_temp: Option<(u8, f64)> = None;
                 for n in 1..=16 {
                     let input_path = dir.join(format!("temp{n}_input"));
                     let Some(raw) = read_trimmed(&input_path) else {
@@ -84,26 +99,38 @@ impl SensorSampler {
                         continue;
                     }
                     let raw_label = read_trimmed(&dir.join(format!("temp{n}_label")));
-
-                    // Keep the primary temperature per chip to avoid noisy per-core bloat on 64-core CPUs,
-                    // while retaining named summary channels (Tctl, Package, Composite, edge, junction).
-                    if !should_include_temp(&chip, n, raw_label.as_deref()) {
-                        continue;
+                    let prio = if is_cpu {
+                        cpu_temp_channel_priority(&chip, n, raw_label.as_deref())
+                    } else {
+                        gpu_temp_channel_priority(n, raw_label.as_deref())
+                    };
+                    if prio > 0 && best_temp.map_or(true, |(best_p, _)| prio > best_p) {
+                        best_temp = Some((prio, c));
                     }
+                }
 
-                    let (key, label) = format_sensor_identity(&chip, chip_instance, raw_label.as_deref(), n, "temp");
-                    let prio = cpu_temp_match_priority(&chip, raw_label.as_deref());
-                    if prio > cpu_temp_priority {
-                        cpu_temp_priority = prio;
-                        cpu_temp_c = Some(c);
-                    }
-
+                if let Some((prio, c)) = best_temp {
+                    let (key, label) = if is_cpu {
+                        if prio > cpu_temp_priority {
+                            cpu_temp_priority = prio;
+                            cpu_temp_c = Some(c);
+                        }
+                        if inst > 0 {
+                            (format!("cpu{inst}"), format!("CPU {inst}"))
+                        } else {
+                            ("cpu".to_string(), "CPU".to_string())
+                        }
+                    } else if inst > 0 {
+                        (format!("gpu{inst}"), format!("GPU {inst}"))
+                    } else {
+                        ("gpu".to_string(), "GPU".to_string())
+                    };
                     if temps.len() < 32 {
                         temps.push(SensorTempReading { key, label, value_c: c });
                     }
                 }
 
-                // Powers (power1..power8: average preferred over input)
+                // Pick a single canonical power reading per CPU/GPU hwmon chip (average preferred over input).
                 for n in 1..=8 {
                     let raw = read_trimmed(&dir.join(format!("power{n}_average")))
                         .or_else(|| read_trimmed(&dir.join(format!("power{n}_input"))));
@@ -117,17 +144,27 @@ impl SensorSampler {
                     if !(0.0..100_000.0).contains(&w) {
                         continue;
                     }
-                    let raw_label = read_trimmed(&dir.join(format!("power{n}_label")));
-                    let (key, label) = format_sensor_identity(&chip, chip_instance, raw_label.as_deref(), n, "power");
+                    let (key, label) = if is_cpu {
+                        if inst > 0 {
+                            (format!("cpu{inst}_power"), format!("CPU {inst}"))
+                        } else {
+                            ("cpu_power".to_string(), "CPU".to_string())
+                        }
+                    } else if inst > 0 {
+                        (format!("gpu{inst}_power"), format!("GPU {inst}"))
+                    } else {
+                        ("gpu_power".to_string(), "GPU".to_string())
+                    };
                     if powers.len() < 16 {
                         powers.push(SensorPowerReading { key, label, value_w: w });
                     }
+                    break;
                 }
             }
         }
 
-        // Fallback thermal_zone if hwmon yielded zero temperatures
-        if temps.is_empty() {
+        // Fallback thermal_zone for ARM/embedded boards (e.g. OpenWrt routers) where hwmon has no CPU sensor.
+        if cpu_temp_c.is_none() {
             if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
                 let mut zones: Vec<(String, PathBuf)> = entries
                     .filter_map(|e| e.ok())
@@ -163,18 +200,17 @@ impl SensorSampler {
                         matched_soc_temp = Some(matched_soc_temp.map_or(c, |prev| prev.max(c)));
                     }
                     fallback_max_temp = Some(fallback_max_temp.map_or(c, |prev| prev.max(c)));
+                }
 
+                if let Some(c) = matched_soc_temp.or(fallback_max_temp) {
+                    cpu_temp_c = Some(c);
                     if temps.len() < 32 {
                         temps.push(SensorTempReading {
-                            key: sanitize_key(&ztype),
-                            label: ztype,
+                            key: "cpu".to_string(),
+                            label: "CPU".to_string(),
                             value_c: c,
                         });
                     }
-                }
-
-                if cpu_temp_c.is_none() {
-                    cpu_temp_c = matched_soc_temp.or(fallback_max_temp);
                 }
             }
         }
@@ -183,29 +219,6 @@ impl SensorSampler {
         for p in self.sample_rapl_powers() {
             if powers.len() < 16 {
                 powers.push(p);
-            }
-        }
-
-        // 3. Battery discharge power from /sys/class/power_supply/*/power_now (laptops / UPS)
-        if powers.is_empty() {
-            if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
-                for e in entries.filter_map(|e| e.ok()) {
-                    let status = read_trimmed(&e.path().join("status")).unwrap_or_default();
-                    if !status.eq_ignore_ascii_case("Discharging") {
-                        continue;
-                    }
-                    if let Some(uw) = read_trimmed(&e.path().join("power_now")).and_then(|s| s.parse::<f64>().ok()) {
-                        let w = round2(uw / 1_000_000.0);
-                        if w > 0.0 && w < 10_000.0 {
-                            let name = e.file_name().to_string_lossy().to_string();
-                            powers.push(SensorPowerReading {
-                                key: sanitize_key(&format!("battery_{name}")),
-                                label: format!("Battery ({name})"),
-                                value_w: w,
-                            });
-                        }
-                    }
-                }
             }
         }
 
@@ -276,89 +289,60 @@ impl SensorSampler {
     }
 }
 
-fn should_include_temp(chip: &str, idx: usize, label: Option<&str>) -> bool {
-    match chip {
-        // On NVMe drives, temp1 (Composite) is the canonical drive temperature; skip extra sensor duplicates
-        "nvme" => idx == 1,
-        // On coretemp, keep Package id * (skip per-core lines if many)
-        "coretemp" => match label {
-            Some(l) => l.to_ascii_lowercase().contains("package") || idx == 1,
-            None => idx == 1,
-        },
-        // On k10temp, keep Tctl / Tdie / Tccd1
-        "k10temp" | "zenpower" => match label {
-            Some(l) => {
-                let low = l.to_ascii_lowercase();
-                low.contains("tctl") || low.contains("tdie") || idx == 1
-            }
-            None => idx == 1,
-        },
-        // On amdgpu, keep edge / junction
-        "amdgpu" => match label {
-            Some(l) => {
-                let low = l.to_ascii_lowercase();
-                low == "edge" || low == "junction"
-            }
-            None => idx == 1,
-        },
-        _ => idx == 1,
-    }
+pub(crate) fn is_cpu_hwmon_chip(chip: &str) -> bool {
+    matches!(
+        chip,
+        "k10temp" | "zenpower" | "coretemp" | "cpu_thermal" | "soc_thermal" | "x86_pkg_temp"
+    )
 }
 
-fn cpu_temp_match_priority(chip: &str, label: Option<&str>) -> u8 {
-    let l = label.unwrap_or("").to_ascii_lowercase();
+pub(crate) fn is_gpu_hwmon_chip(chip: &str) -> bool {
+    matches!(chip, "amdgpu" | "nouveau" | "xe" | "i915")
+}
+
+pub(crate) fn cpu_temp_channel_priority(chip: &str, idx: usize, label: Option<&str>) -> u8 {
+    let l = label.unwrap_or("").trim().to_ascii_lowercase();
     match chip {
         "k10temp" | "zenpower" => {
             if l.contains("tdie") {
                 100
             } else if l.contains("tctl") {
                 95
-            } else {
+            } else if idx == 1 {
                 80
+            } else {
+                0
             }
         }
         "coretemp" => {
             if l.contains("package") {
                 100
-            } else {
+            } else if idx == 1 {
                 75
+            } else {
+                0
             }
         }
-        "cpu_thermal" | "soc_thermal" | "x86_pkg_temp" => 90,
+        "cpu_thermal" | "soc_thermal" | "x86_pkg_temp" => {
+            if idx == 1 {
+                90
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }
 
-fn format_sensor_identity(
-    chip: &str,
-    instance: usize,
-    raw_label: Option<&str>,
-    idx: usize,
-    kind: &str,
-) -> (String, String) {
-    let suffix = if instance > 0 {
-        format!("{chip}{instance}")
-    } else {
-        chip.to_string()
-    };
-    let clean_label = raw_label
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-
-    let label = match (chip, clean_label) {
-        ("k10temp" | "zenpower", Some(l)) => format!("CPU {l}"),
-        ("coretemp", Some(l)) => format!("CPU {l}"),
-        ("nvme", _) => format!("NVMe {instance}"),
-        ("amdgpu", Some(l)) => format!("GPU {l}"),
-        ("amdgpu", None) => format!("GPU {kind}{idx}"),
-        (_, Some(l)) => format!("{suffix} {l}"),
-        (_, None) => suffix.clone(),
-    };
-    let key = match clean_label {
-        Some(l) => sanitize_key(&format!("{suffix}_{l}")),
-        None => sanitize_key(&format!("{suffix}_{kind}{idx}")),
-    };
-    (key, label)
+pub(crate) fn gpu_temp_channel_priority(idx: usize, label: Option<&str>) -> u8 {
+    match label.map(|l| l.trim().to_ascii_lowercase()).as_deref() {
+        Some("edge") => 100,
+        Some("junction") | Some("hotspot") => 80,
+        Some("mem") | Some("memory") => 40,
+        Some(_) => 60,
+        None if idx == 1 => 90,
+        None => 50,
+    }
 }
 
 fn sanitize_key(raw: &str) -> String {
@@ -413,5 +397,27 @@ mod tests {
         assert_eq!(parse_thermal_zone_temp("55"), Some(55.0));
         assert_eq!(parse_thermal_zone_temp("56.4"), Some(56.4));
         assert_eq!(parse_thermal_zone_temp("999000"), None);
+    }
+
+    #[test]
+    fn whitelists_cpu_and_gpu_sensors_only() {
+        assert!(is_cpu_hwmon_chip("k10temp"));
+        assert!(is_cpu_hwmon_chip("coretemp"));
+        assert!(is_gpu_hwmon_chip("amdgpu"));
+        assert!(!is_cpu_hwmon_chip("nvme") && !is_gpu_hwmon_chip("nvme"));
+        assert!(!is_cpu_hwmon_chip("iwlwifi_1") && !is_gpu_hwmon_chip("iwlwifi_1"));
+
+        assert!(
+            gpu_temp_channel_priority(1, Some("edge"))
+                > gpu_temp_channel_priority(2, Some("junction"))
+        );
+        assert!(
+            gpu_temp_channel_priority(2, Some("junction"))
+                > gpu_temp_channel_priority(3, Some("mem"))
+        );
+        assert!(
+            cpu_temp_channel_priority("k10temp", 1, Some("Tctl"))
+                > cpu_temp_channel_priority("k10temp", 3, Some("Tccd1"))
+        );
     }
 }
