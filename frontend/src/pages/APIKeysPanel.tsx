@@ -10,13 +10,14 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   Trash2,
   X,
 } from 'lucide-react';
 import { LoadingState } from '@/components/LoadingState';
-import { Select } from '@/components/Select';
+import { Select, type SelectOption } from '@/components/Select';
 import { useToast } from '@/components/Toast';
 import { Tooltip } from '@/components/Tooltip';
 import {
@@ -61,11 +62,38 @@ function nextRowUid(): string {
   return `row-${policyRowCounter}`;
 }
 
+type KeyStatusFilter = 'all' | 'active' | 'disabled' | 'expired';
+type KeySortBy = 'newest' | 'last_used' | 'name';
+
+function getAPIKeyStatus(item: APIKey, nowMs: number): 'active' | 'disabled' | 'expired' {
+  if (!item.enabled) return 'disabled';
+  if (item.expires_at && new Date(item.expires_at).getTime() <= nowMs) return 'expired';
+  return 'active';
+}
+
+function getKeyModuleIDs(item: APIKey, permMap: Map<string, PermissionSchemaItem>): Set<string> {
+  const out = new Set<string>();
+  for (const rule of item.policies) {
+    const def = permMap.get(rule.permission);
+    if (def?.module_id) {
+      out.add(def.module_id);
+    } else {
+      const idx = rule.permission.indexOf(':');
+      if (idx > 0) out.add(rule.permission.slice(0, idx));
+    }
+  }
+  return out;
+}
+
 export function APIKeysPanel() {
   const qc = useQueryClient();
   const { showToast } = useToast();
   const [editing, setEditing] = useState<APIKey | 'new' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [moduleFilter, setModuleFilter] = useState('all');
+  const [permissionFilter, setPermissionFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState<KeyStatusFilter>('all');
+  const [sortBy, setSortBy] = useState<KeySortBy>('newest');
   const [openMenuId, setOpenMenuId] = useState<number | null>(null);
   const [revealedKey, setRevealedKey] = useState<{ name: string; key: string } | null>(null);
   const [copied, setCopied] = useState(false);
@@ -115,10 +143,148 @@ export function APIKeysPanel() {
   });
   const apiKeys = keysData?.api_keys ?? [];
 
+  const moduleGroups = useMemo<ModuleGroup[]>(() => {
+    const groups: ModuleGroup[] = [];
+    const indexById = new Map<string, number>();
+    for (const p of permissions) {
+      const existing = indexById.get(p.module_id);
+      if (existing !== undefined) {
+        groups[existing].items.push(p);
+      } else {
+        indexById.set(p.module_id, groups.length);
+        groups.push({
+          moduleId: p.module_id,
+          moduleName: p.module_name,
+          items: [p],
+        });
+      }
+    }
+    return groups;
+  }, [permissions]);
+
+  const activeModuleGroup = useMemo(
+    () => (moduleFilter === 'all' ? null : moduleGroups.find((g) => g.moduleId === moduleFilter) ?? null),
+    [moduleFilter, moduleGroups],
+  );
+
+  const moduleFilterOptions = useMemo<SelectOption[]>(() => {
+    const counts = new Map<string, number>();
+    for (const item of apiKeys) {
+      for (const mid of getKeyModuleIDs(item, permMap)) {
+        counts.set(mid, (counts.get(mid) ?? 0) + 1);
+      }
+    }
+    return [
+      {
+        value: 'all',
+        label: '全部模块',
+        badge: <span className="font-mono text-[11px] text-zinc-400">{apiKeys.length}</span>,
+      },
+      ...moduleGroups.map((g) => ({
+        value: g.moduleId,
+        label: g.moduleName,
+        badge: <span className="font-mono text-[11px] text-zinc-400">{counts.get(g.moduleId) ?? 0}</span>,
+      })),
+    ];
+  }, [apiKeys, moduleGroups, permMap]);
+
+  const permissionFilterOptions = useMemo<SelectOption[]>(() => {
+    if (!activeModuleGroup || activeModuleGroup.items.length <= 1) return [];
+    const counts = new Map<string, number>();
+    for (const item of apiKeys) {
+      const seen = new Set<string>();
+      for (const rule of item.policies) {
+        if (!seen.has(rule.permission)) {
+          seen.add(rule.permission);
+          counts.set(rule.permission, (counts.get(rule.permission) ?? 0) + 1);
+        }
+      }
+    }
+    return [
+      { value: 'all', label: '全部权限' },
+      ...activeModuleGroup.items.map((p) => ({
+        value: p.key,
+        label: p.label,
+        badge: <span className="font-mono text-[11px] text-zinc-400">{counts.get(p.key) ?? 0}</span>,
+      })),
+    ];
+  }, [activeModuleGroup, apiKeys]);
+
+  const statusFilterOptions = useMemo<SelectOption[]>(() => {
+    const nowMs = Date.now();
+    let active = 0;
+    let disabled = 0;
+    let expired = 0;
+    for (const item of apiKeys) {
+      const st = getAPIKeyStatus(item, nowMs);
+      if (st === 'active') active += 1;
+      else if (st === 'disabled') disabled += 1;
+      else expired += 1;
+    }
+    return [
+      {
+        value: 'all',
+        label: '全部状态',
+        badge: <span className="font-mono text-[11px] text-zinc-400">{apiKeys.length}</span>,
+      },
+      {
+        value: 'active',
+        label: '启用中',
+        badge: <span className="font-mono text-[11px] text-emerald-600">{active}</span>,
+      },
+      {
+        value: 'disabled',
+        label: '已停用',
+        badge: <span className="font-mono text-[11px] text-amber-600">{disabled}</span>,
+      },
+      {
+        value: 'expired',
+        label: '已过期',
+        badge: <span className="font-mono text-[11px] text-red-500">{expired}</span>,
+      },
+    ];
+  }, [apiKeys]);
+
+  const sortOptions: SelectOption[] = useMemo(
+    () => [
+      { value: 'newest', label: '最新创建' },
+      { value: 'last_used', label: '最近使用' },
+      { value: 'name', label: '按名称' },
+    ],
+    [],
+  );
+
+  const hasActiveFilters =
+    searchQuery.trim() !== '' ||
+    moduleFilter !== 'all' ||
+    permissionFilter !== 'all' ||
+    statusFilter !== 'all';
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setModuleFilter('all');
+    setPermissionFilter('all');
+    setStatusFilter('all');
+  };
+
   const filteredKeys = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return apiKeys;
-    return apiKeys.filter((item) => {
+    const nowMs = Date.now();
+
+    const matched = apiKeys.filter((item) => {
+      if (statusFilter !== 'all' && getAPIKeyStatus(item, nowMs) !== statusFilter) {
+        return false;
+      }
+      if (moduleFilter !== 'all' && !getKeyModuleIDs(item, permMap).has(moduleFilter)) {
+        return false;
+      }
+      if (
+        permissionFilter !== 'all' &&
+        !item.policies.some((rule) => rule.permission === permissionFilter)
+      ) {
+        return false;
+      }
+      if (!q) return true;
       if (item.name.toLowerCase().includes(q)) return true;
       if (item.key_prefix.toLowerCase().includes(q)) return true;
       return item.policies.some((rule) => {
@@ -137,7 +303,27 @@ export function APIKeysPanel() {
         return false;
       });
     });
-  }, [apiKeys, searchQuery, permMap]);
+
+    const sorted = [...matched];
+    if (sortBy === 'last_used') {
+      sorted.sort((a, b) => {
+        const ta = a.last_used_at ? new Date(a.last_used_at).getTime() : 0;
+        const tb = b.last_used_at ? new Date(b.last_used_at).getTime() : 0;
+        if (tb !== ta) return tb - ta;
+        return b.id - a.id;
+      });
+    } else if (sortBy === 'name') {
+      sorted.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    } else {
+      sorted.sort((a, b) => {
+        const ta = new Date(a.created_at).getTime();
+        const tb = new Date(b.created_at).getTime();
+        if (tb !== ta) return tb - ta;
+        return b.id - a.id;
+      });
+    }
+    return sorted;
+  }, [apiKeys, searchQuery, moduleFilter, permissionFilter, statusFilter, sortBy, permMap]);
 
   const toggleEnabledMut = useMutation({
     mutationFn: (item: APIKey) =>
@@ -189,24 +375,76 @@ export function APIKeysPanel() {
     <div className="space-y-4">
       {/* Toolbar (Cloudflare DNS style) */}
       <div className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="relative w-full sm:w-auto sm:flex-1 sm:min-w-[220px] sm:max-w-sm">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索名称、前缀或权限..."
-              className="yd-input-sm w-full pl-8 pr-7"
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-1 flex-wrap items-center gap-2 min-w-0">
+            <div className="relative w-full sm:w-56 md:w-64">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="搜索名称、前缀或权限..."
+                className="yd-input-sm w-full pl-8 pr-7"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-600"
+                  aria-label="清除搜索"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {moduleGroups.length > 0 && (
+              <Select
+                value={moduleFilter}
+                onChange={(v) => {
+                  setModuleFilter(v);
+                  setPermissionFilter('all');
+                }}
+                options={moduleFilterOptions}
+                ariaLabel="按模块筛选"
+                className="w-[136px]"
+              />
+            )}
+
+            {permissionFilterOptions.length > 0 && (
+              <Select
+                value={permissionFilter}
+                onChange={setPermissionFilter}
+                options={permissionFilterOptions}
+                ariaLabel="按具体权限筛选"
+                className="w-[144px]"
+              />
+            )}
+
+            <Select
+              value={statusFilter}
+              onChange={(v) => setStatusFilter(v as KeyStatusFilter)}
+              options={statusFilterOptions}
+              ariaLabel="按状态筛选"
+              className="w-[122px]"
             />
-            {searchQuery && (
+
+            <Select
+              value={sortBy}
+              onChange={(v) => setSortBy(v as KeySortBy)}
+              options={sortOptions}
+              ariaLabel="排序方式"
+              className="w-[112px]"
+            />
+
+            {hasActiveFilters && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-600"
-                aria-label="清除搜索"
+                onClick={resetFilters}
+                className="yd-btn-ghost px-2 py-1 text-xs text-zinc-500"
               >
-                <X className="h-3.5 w-3.5" />
+                <RotateCcw className="h-3 w-3" />
+                重置
               </button>
             )}
           </div>
@@ -233,10 +471,17 @@ export function APIKeysPanel() {
           </button>
         </div>
 
-        <p className="text-xs text-zinc-500">
-          通过 <code className="yd-code">Authorization: Bearer ydk_...</code> 鉴权，推送终结点另支持{' '}
-          <code className="yd-code">?key=</code> 参数。
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+          <p>
+            通过 <code className="yd-code">Authorization: Bearer ydk_...</code> 鉴权，推送终结点另支持{' '}
+            <code className="yd-code">?key=</code> 参数。
+          </p>
+          {apiKeys.length > 0 && hasActiveFilters && (
+            <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+              已筛选 {filteredKeys.length} / {apiKeys.length}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* One-time revealed key banner */}
@@ -303,7 +548,19 @@ export function APIKeysPanel() {
       ) : apiKeys.length === 0 ? (
         <div className="yd-empty p-10 text-xs">暂无 API Key</div>
       ) : filteredKeys.length === 0 ? (
-        <div className="yd-empty p-10 text-xs">没有匹配「{searchQuery.trim()}」的 API Key</div>
+        <div className="yd-empty p-10 text-xs space-y-2.5">
+          <div>
+            {searchQuery.trim()
+              ? `没有匹配「${searchQuery.trim()}」的 API Key`
+              : '当前筛选条件下没有匹配的 API Key'}
+          </div>
+          {hasActiveFilters && (
+            <button type="button" onClick={resetFilters} className="yd-btn-secondary text-xs">
+              <RotateCcw className="h-3 w-3" />
+              重置筛选条件
+            </button>
+          )}
+        </div>
       ) : (
         <div className="yd-card">
           {/* Desktop table header */}
