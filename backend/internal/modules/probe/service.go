@@ -94,8 +94,10 @@ type MetricSampleRecord struct {
 	DiskUsedBytes   int64
 	DiskTotalBytes  int64
 	NetRxBpsAvg     int64
+	NetRxBpsP95     int64
 	NetRxBpsMax     int64
 	NetTxBpsAvg     int64
+	NetTxBpsP95     int64
 	NetTxBpsMax     int64
 	NetRxBytesDelta int64
 	NetTxBytesDelta int64
@@ -124,8 +126,10 @@ type MetricHourlyRecord struct {
 	DiskUsedMax     int64
 	DiskTotalBytes  int64
 	NetRxBpsAvg     int64
+	NetRxBpsP95     int64
 	NetRxBpsMax     int64
 	NetTxBpsAvg     int64
+	NetTxBpsP95     int64
 	NetTxBpsMax     int64
 	NetRxBytesDelta int64
 	NetTxBytesDelta int64
@@ -1448,8 +1452,10 @@ func rawToHistoryPoint(p rawPoint) HistoryPoint {
 		DiskUsedBytes:   p.DiskUsedBytes,
 		DiskTotalBytes:  p.DiskTotalBytes,
 		NetRxBpsAvg:     p.RxBps,
+		NetRxBpsP95:     p.RxBps,
 		NetRxBpsMax:     p.RxBps,
 		NetTxBpsAvg:     p.TxBps,
+		NetTxBpsP95:     p.TxBps,
 		NetTxBpsMax:     p.TxBps,
 		NetRxBytesDelta: p.RxBytesDelta,
 		NetTxBytesDelta: p.TxBytesDelta,
@@ -1463,6 +1469,14 @@ func rawToHistoryPoint(p rawPoint) HistoryPoint {
 }
 
 func sampleToHistoryPoint(s MetricSampleRecord) HistoryPoint {
+	rxP95 := s.NetRxBpsP95
+	if rxP95 == 0 && s.NetRxBpsAvg > 0 {
+		rxP95 = s.NetRxBpsAvg
+	}
+	txP95 := s.NetTxBpsP95
+	if txP95 == 0 && s.NetTxBpsAvg > 0 {
+		txP95 = s.NetTxBpsAvg
+	}
 	pt := HistoryPoint{
 		TS:              s.BucketAt.UTC(),
 		CPUPctAvg:       round2(float64(s.CPUPctAvg)),
@@ -1475,8 +1489,10 @@ func sampleToHistoryPoint(s MetricSampleRecord) HistoryPoint {
 		DiskUsedBytes:   s.DiskUsedBytes,
 		DiskTotalBytes:  s.DiskTotalBytes,
 		NetRxBpsAvg:     s.NetRxBpsAvg,
+		NetRxBpsP95:     rxP95,
 		NetRxBpsMax:     s.NetRxBpsMax,
 		NetTxBpsAvg:     s.NetTxBpsAvg,
+		NetTxBpsP95:     txP95,
 		NetTxBpsMax:     s.NetTxBpsMax,
 		NetRxBytesDelta: s.NetRxBytesDelta,
 		NetTxBytesDelta: s.NetTxBytesDelta,
@@ -1493,6 +1509,14 @@ func sampleToHistoryPoint(s MetricSampleRecord) HistoryPoint {
 }
 
 func hourlyToHistoryPoint(h MetricHourlyRecord) HistoryPoint {
+	rxP95 := h.NetRxBpsP95
+	if rxP95 == 0 && h.NetRxBpsAvg > 0 {
+		rxP95 = h.NetRxBpsAvg
+	}
+	txP95 := h.NetTxBpsP95
+	if txP95 == 0 && h.NetTxBpsAvg > 0 {
+		txP95 = h.NetTxBpsAvg
+	}
 	pt := HistoryPoint{
 		TS:              h.BucketAt.UTC(),
 		CPUPctAvg:       round2(float64(h.CPUPctAvg)),
@@ -1505,8 +1529,10 @@ func hourlyToHistoryPoint(h MetricHourlyRecord) HistoryPoint {
 		DiskUsedBytes:   h.DiskUsedAvg,
 		DiskTotalBytes:  h.DiskTotalBytes,
 		NetRxBpsAvg:     h.NetRxBpsAvg,
+		NetRxBpsP95:     rxP95,
 		NetRxBpsMax:     h.NetRxBpsMax,
 		NetTxBpsAvg:     h.NetTxBpsAvg,
+		NetTxBpsP95:     txP95,
 		NetTxBpsMax:     h.NetTxBpsMax,
 		NetRxBytesDelta: h.NetRxBytesDelta,
 		NetTxBytesDelta: h.NetTxBytesDelta,
@@ -1539,8 +1565,12 @@ type groupAcc struct {
 	diskTotal     int64
 	rxBpsSum      int64
 	rxBpsMax      int64
+	rxBpsVals     []int64
+	rxP95Single   int64
 	txBpsSum      int64
 	txBpsMax      int64
+	txBpsVals     []int64
+	txP95Single   int64
 	rxBytesDelta  int64
 	txBytesDelta  int64
 	tempSum       float64
@@ -1595,7 +1625,23 @@ func (a *groupAcc) addSample(s MetricSampleRecord) {
 	a.diskSum += s.DiskUsedBytes * w
 	a.diskTotal = s.DiskTotalBytes
 	a.rxBpsSum += s.NetRxBpsAvg * w
+	a.rxBpsVals = append(a.rxBpsVals, s.NetRxBpsAvg)
+	if len(a.rxBpsVals) == 1 {
+		if s.NetRxBpsP95 > 0 {
+			a.rxP95Single = s.NetRxBpsP95
+		} else {
+			a.rxP95Single = s.NetRxBpsAvg
+		}
+	}
 	a.txBpsSum += s.NetTxBpsAvg * w
+	a.txBpsVals = append(a.txBpsVals, s.NetTxBpsAvg)
+	if len(a.txBpsVals) == 1 {
+		if s.NetTxBpsP95 > 0 {
+			a.txP95Single = s.NetTxBpsP95
+		} else {
+			a.txP95Single = s.NetTxBpsAvg
+		}
+	}
 	a.rxBytesDelta += s.NetRxBytesDelta
 	a.txBytesDelta += s.NetTxBytesDelta
 
@@ -1666,7 +1712,23 @@ func (a *groupAcc) addHourly(h MetricHourlyRecord) {
 	a.diskSum += h.DiskUsedAvg * w
 	a.diskTotal = h.DiskTotalBytes
 	a.rxBpsSum += h.NetRxBpsAvg * w
+	a.rxBpsVals = append(a.rxBpsVals, h.NetRxBpsAvg)
+	if len(a.rxBpsVals) == 1 {
+		if h.NetRxBpsP95 > 0 {
+			a.rxP95Single = h.NetRxBpsP95
+		} else {
+			a.rxP95Single = h.NetRxBpsAvg
+		}
+	}
 	a.txBpsSum += h.NetTxBpsAvg * w
+	a.txBpsVals = append(a.txBpsVals, h.NetTxBpsAvg)
+	if len(a.txBpsVals) == 1 {
+		if h.NetTxBpsP95 > 0 {
+			a.txP95Single = h.NetTxBpsP95
+		} else {
+			a.txP95Single = h.NetTxBpsAvg
+		}
+	}
 	a.rxBytesDelta += h.NetRxBytesDelta
 	a.txBytesDelta += h.NetTxBytesDelta
 
@@ -1749,6 +1811,41 @@ func (a *groupAcc) sensorsJSON() *SensorBucketJSON {
 	return out
 }
 
+func (a *groupAcc) netRxP95() int64 {
+	if len(a.rxBpsVals) >= 2 {
+		return percentile95Int64(a.rxBpsVals)
+	}
+	return a.rxP95Single
+}
+
+func (a *groupAcc) netTxP95() int64 {
+	if len(a.txBpsVals) >= 2 {
+		return percentile95Int64(a.txBpsVals)
+	}
+	return a.txP95Single
+}
+
+func percentile95Int64(vals []int64) int64 {
+	n := len(vals)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return vals[0]
+	}
+	cp := make([]int64, n)
+	copy(cp, vals)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	idx := int(math.Ceil(float64(n)*0.95)) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= n {
+		idx = n - 1
+	}
+	return cp[idx]
+}
+
 func (a *groupAcc) toHistoryPoint() HistoryPoint {
 	w := a.weight
 	if w <= 0 {
@@ -1766,8 +1863,10 @@ func (a *groupAcc) toHistoryPoint() HistoryPoint {
 		DiskUsedBytes:   a.diskSum / w,
 		DiskTotalBytes:  a.diskTotal,
 		NetRxBpsAvg:     a.rxBpsSum / w,
+		NetRxBpsP95:     a.netRxP95(),
 		NetRxBpsMax:     a.rxBpsMax,
 		NetTxBpsAvg:     a.txBpsSum / w,
+		NetTxBpsP95:     a.netTxP95(),
 		NetTxBpsMax:     a.txBpsMax,
 		NetRxBytesDelta: a.rxBytesDelta,
 		NetTxBytesDelta: a.txBytesDelta,
@@ -1835,8 +1934,10 @@ func aggregateSamplesToHourly(samples []MetricSampleRecord) []MetricHourlyRecord
 			DiskUsedMax:     a.diskMax,
 			DiskTotalBytes:  a.diskTotal,
 			NetRxBpsAvg:     a.rxBpsSum / w,
+			NetRxBpsP95:     a.netRxP95(),
 			NetRxBpsMax:     a.rxBpsMax,
 			NetTxBpsAvg:     a.txBpsSum / w,
+			NetTxBpsP95:     a.netTxP95(),
 			NetTxBpsMax:     a.txBpsMax,
 			NetRxBytesDelta: a.rxBytesDelta,
 			NetTxBytesDelta: a.txBytesDelta,

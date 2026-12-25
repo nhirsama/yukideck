@@ -99,8 +99,10 @@ type minuteBucket struct {
 	DiskTotalBytes  int64
 	NetRxBpsSum     int64
 	NetRxBpsMax     int64
+	NetRxBpsSamples []int64
 	NetTxBpsSum     int64
 	NetTxBpsMax     int64
+	NetTxBpsSamples []int64
 	NetRxBytesDelta int64
 	NetTxBytesDelta int64
 	TempSum         float64
@@ -139,9 +141,15 @@ func (b *minuteBucket) add(p rawPoint) {
 	if b.SampleCount == 1 || p.RxBps > b.NetRxBpsMax {
 		b.NetRxBpsMax = p.RxBps
 	}
+	if len(b.NetRxBpsSamples) < 120 {
+		b.NetRxBpsSamples = append(b.NetRxBpsSamples, p.RxBps)
+	}
 	b.NetTxBpsSum += p.TxBps
 	if b.SampleCount == 1 || p.TxBps > b.NetTxBpsMax {
 		b.NetTxBpsMax = p.TxBps
+	}
+	if len(b.NetTxBpsSamples) < 120 {
+		b.NetTxBpsSamples = append(b.NetTxBpsSamples, p.TxBps)
 	}
 	b.NetRxBytesDelta += p.RxBytesDelta
 	b.NetTxBytesDelta += p.TxBytesDelta
@@ -212,8 +220,10 @@ func (b *minuteBucket) toRecord() MetricSampleRecord {
 		DiskUsedBytes:   b.DiskUsedBytes,
 		DiskTotalBytes:  b.DiskTotalBytes,
 		NetRxBpsAvg:     b.NetRxBpsSum / int64(n),
+		NetRxBpsP95:     percentile95Int64(b.NetRxBpsSamples),
 		NetRxBpsMax:     b.NetRxBpsMax,
 		NetTxBpsAvg:     b.NetTxBpsSum / int64(n),
+		NetTxBpsP95:     percentile95Int64(b.NetTxBpsSamples),
 		NetTxBpsMax:     b.NetTxBpsMax,
 		NetRxBytesDelta: b.NetRxBytesDelta,
 		NetTxBytesDelta: b.NetTxBytesDelta,

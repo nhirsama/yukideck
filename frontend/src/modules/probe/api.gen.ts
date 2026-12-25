@@ -209,8 +209,10 @@ export interface HistoryPoint {
   disk_used_bytes: number /* int64 */;
   disk_total_bytes: number /* int64 */;
   net_rx_bps_avg: number /* int64 */;
+  net_rx_bps_p95: number /* int64 */;
   net_rx_bps_max: number /* int64 */;
   net_tx_bps_avg: number /* int64 */;
+  net_tx_bps_p95: number /* int64 */;
   net_tx_bps_max: number /* int64 */;
   net_rx_bytes_delta: number /* int64 */;
   net_tx_bytes_delta: number /* int64 */;

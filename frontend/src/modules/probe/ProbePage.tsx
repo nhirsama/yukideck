@@ -233,10 +233,18 @@ export default function ProbePage() {
                   node.online ? 'bg-emerald-500' : 'bg-zinc-300'
                 }`}
               />
-              <span className="inline-flex shrink-0 items-center" title={locTooltip}>
-                <FlagIcon location={node.location} />
-              </span>
-              <h2 className="truncate text-sm font-semibold text-zinc-800">{node.name}</h2>
+              <Tooltip content={locTooltip} disabled={isOverlay || reorder.isDragging || !locTooltip}>
+                <span className="inline-flex shrink-0 items-center">
+                  <FlagIcon location={node.location} />
+                </span>
+              </Tooltip>
+              <Tooltip
+                content={node.name}
+                onlyWhenTruncated
+                disabled={isOverlay || reorder.isDragging}
+              >
+                <h2 className="truncate text-sm font-semibold text-zinc-800">{node.name}</h2>
+              </Tooltip>
               {flagCode === 'LAN' && (
                 <span className="text-[11px] text-zinc-400 shrink-0">局域网</span>
               )}
@@ -260,9 +268,13 @@ export default function ProbePage() {
           <div className="mt-2.5 flex items-center justify-between gap-2 text-xs text-zinc-500">
             <div className="flex items-center gap-1.5 min-w-0">
               <OsIcon distro={node.system.os_distro} />
-              <span className="truncate" title={node.system.os_distro}>
-                {formatShortOs(node.system.os_distro)}
-              </span>
+              <Tooltip
+                content={node.system.os_distro || formatShortOs(node.system.os_distro)}
+                onlyWhenTruncated
+                disabled={isOverlay || reorder.isDragging}
+              >
+                <span className="truncate">{formatShortOs(node.system.os_distro)}</span>
+              </Tooltip>
               {node.system.arch && (
                 <span className="shrink-0 font-mono text-[11px] text-zinc-400">
                   {node.system.arch}
@@ -272,16 +284,20 @@ export default function ProbePage() {
 
             <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
               {node.online && node.stats.cpu_temp_c !== undefined && (
-                <span className="inline-flex items-center gap-0.5 text-amber-600" title="整机参考温度">
-                  <Thermometer className="h-3 w-3" />
-                  {node.stats.cpu_temp_c.toFixed(1)}°C
-                </span>
+                <Tooltip content="整机参考温度" disabled={isOverlay || reorder.isDragging}>
+                  <span className="inline-flex items-center gap-0.5 text-amber-600">
+                    <Thermometer className="h-3 w-3" />
+                    {node.stats.cpu_temp_c.toFixed(1)}°C
+                  </span>
+                </Tooltip>
               )}
               {node.online && node.stats.power_total_w !== undefined && (
-                <span className="inline-flex items-center gap-0.5 text-sky-600" title="整机功耗">
-                  <Zap className="h-3 w-3" />
-                  {node.stats.power_total_w.toFixed(1)}W
-                </span>
+                <Tooltip content="整机功耗" disabled={isOverlay || reorder.isDragging}>
+                  <span className="inline-flex items-center gap-0.5 text-sky-600">
+                    <Zap className="h-3 w-3" />
+                    {node.stats.power_total_w.toFixed(1)}W
+                  </span>
+                </Tooltip>
               )}
             </div>
           </div>
@@ -361,21 +377,25 @@ export default function ProbePage() {
                 ↑ {node.online ? formatBps(node.stats.tx_bps) : '0 B/s'}
               </span>
             </div>
-            <div className="flex items-center gap-2 text-zinc-400" title="累计网络流量">
-              <ArrowUpDown className="h-3 w-3 shrink-0 text-zinc-400" />
-              <span>↓ {formatBytes(node.stats.total_rx_bytes)}</span>
-              <span>↑ {formatBytes(node.stats.total_tx_bytes)}</span>
-            </div>
+            <Tooltip content="累计网络流量" disabled={isOverlay || reorder.isDragging}>
+              <div className="flex items-center gap-2 text-zinc-400">
+                <ArrowUpDown className="h-3 w-3 shrink-0 text-zinc-400" />
+                <span>↓ {formatBytes(node.stats.total_rx_bytes)}</span>
+                <span>↑ {formatBytes(node.stats.total_tx_bytes)}</span>
+              </div>
+            </Tooltip>
           </div>
-          <div
-            className="inline-flex shrink-0 items-center gap-1 text-right text-zinc-400 tabular-nums"
-            title={node.online ? '已连续运行时间' : '最近上报时间'}
+          <Tooltip
+            content={node.online ? '已连续运行时间' : '最近上报时间'}
+            disabled={isOverlay || reorder.isDragging}
           >
-            <Clock className="h-3 w-3 shrink-0 text-zinc-400" />
-            <span>
-              {node.online ? formatUptime(node.uptime_seconds) : formatRelativeSeen(node.last_seen_at)}
-            </span>
-          </div>
+            <div className="inline-flex shrink-0 items-center gap-1 text-right text-zinc-400 tabular-nums">
+              <Clock className="h-3 w-3 shrink-0 text-zinc-400" />
+              <span>
+                {node.online ? formatUptime(node.uptime_seconds) : formatRelativeSeen(node.last_seen_at)}
+              </span>
+            </div>
+          </Tooltip>
         </div>
       </>
     );

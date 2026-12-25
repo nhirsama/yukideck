@@ -23,6 +23,11 @@ interface TooltipProps {
   disabled?: boolean;
   placement?: TooltipPlacement;
   maxWidth?: number;
+  onlyWhenTruncated?: boolean;
+}
+
+function isElementTruncated(el: HTMLElement): boolean {
+  return el.scrollWidth - el.clientWidth > 1 || el.scrollHeight - el.clientHeight > 1;
 }
 
 interface TipCoords {
@@ -38,6 +43,7 @@ export function Tooltip({
   disabled = false,
   placement = 'top',
   maxWidth = 280,
+  onlyWhenTruncated = false,
 }: TooltipProps) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<TipCoords | null>(null);
@@ -125,15 +131,26 @@ export function Tooltip({
 
   const trigger = cloneElement(children, {
     'aria-label':
-      childProps['aria-label'] ?? (typeof content === 'string' ? content : undefined),
+      childProps['aria-label'] ??
+      (!onlyWhenTruncated && typeof content === 'string' ? content : undefined),
     onMouseEnter: (e: MouseEvent<HTMLElement>) => {
       childProps.onMouseEnter?.(e);
       if (typeof window !== 'undefined' && window.matchMedia?.('(hover: none)').matches) {
         return;
       }
+      if (onlyWhenTruncated && !isElementTruncated(e.currentTarget)) {
+        hide();
+        return;
+      }
       triggerElRef.current = e.currentTarget;
       clearTimer();
       timerRef.current = window.setTimeout(() => {
+        if (
+          onlyWhenTruncated &&
+          (!triggerElRef.current || !isElementTruncated(triggerElRef.current))
+        ) {
+          return;
+        }
         setOpen(true);
       }, delay);
     },
@@ -144,6 +161,10 @@ export function Tooltip({
     onFocus: (e: FocusEvent<HTMLElement>) => {
       childProps.onFocus?.(e);
       if (e.currentTarget.matches(':focus-visible')) {
+        if (onlyWhenTruncated && !isElementTruncated(e.currentTarget)) {
+          hide();
+          return;
+        }
         triggerElRef.current = e.currentTarget;
         clearTimer();
         setOpen(true);

@@ -250,8 +250,10 @@ type HistoryPoint struct {
 	DiskUsedBytes   int64              `json:"disk_used_bytes"`
 	DiskTotalBytes  int64              `json:"disk_total_bytes"`
 	NetRxBpsAvg     int64              `json:"net_rx_bps_avg"`
+	NetRxBpsP95     int64              `json:"net_rx_bps_p95"`
 	NetRxBpsMax     int64              `json:"net_rx_bps_max"`
 	NetTxBpsAvg     int64              `json:"net_tx_bps_avg"`
+	NetTxBpsP95     int64              `json:"net_tx_bps_p95"`
 	NetTxBpsMax     int64              `json:"net_tx_bps_max"`
 	NetRxBytesDelta int64              `json:"net_rx_bytes_delta"`
 	NetTxBytesDelta int64              `json:"net_tx_bytes_delta"`

@@ -4,8 +4,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Area,
   AreaChart,
-  Bar,
-  BarChart,
   CartesianGrid,
   ComposedChart,
   Legend,
@@ -33,6 +31,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { DatePicker } from '@/components/DatePicker';
+import { Tooltip as HoverTooltip } from '@/components/Tooltip';
 import { coreApi } from '@/core/api';
 import { getDateOffsetISOInTimezone, useUserTimezone } from '@/core/timezone';
 import {
@@ -146,7 +145,128 @@ const LOAD_AXIS_DOMAIN: [number, (dataMax: number) => number] = [
   0,
   (dataMax: number) => Math.max(1, Math.ceil((Number.isFinite(dataMax) ? dataMax : 0) * 1.2)),
 ];
-const CHART_MARGIN = { top: 12, right: 10, left: 4, bottom: 0 };
+const CHART_MARGIN = { top: 10, right: 12, left: 0, bottom: 0 };
+const TOOLTIP_STYLE = {
+  borderRadius: 10,
+  border: '1px solid #e4e4e7',
+  fontSize: 12,
+  boxShadow: '0 4px 12px rgba(0,0,0,0.06)',
+};
+
+/**
+ * Tight, clean Y-axis domain & evenly spaced ticks (mirrors MijiaPage).
+ */
+function buildNiceAxis(
+  dataMax: number,
+  minFloor = 0,
+  integerOnly = false,
+): { domain: [number, number]; ticks: number[] } {
+  if (!Number.isFinite(dataMax) || dataMax <= minFloor) {
+    const top = minFloor > 0 ? minFloor + 4 : 1;
+    const step = (top - minFloor) / 4;
+    return {
+      domain: [minFloor, top],
+      ticks: [0, 1, 2, 3, 4].map((i) => Number((minFloor + step * i).toPrecision(10))),
+    };
+  }
+
+  const span = dataMax - minFloor;
+  const targetTop = dataMax + span * 0.05;
+  const mults = [1, 1.2, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 8, 10];
+  let best: { score: number; domain: [number, number]; ticks: number[] } | null = null;
+
+  for (const count of [4, 5, 3]) {
+    const rawStep = (targetTop - minFloor) / count;
+    const exp = Math.floor(Math.log10(Math.max(rawStep, 1e-9)));
+    for (const e of [exp - 1, exp, exp + 1]) {
+      const mag = Math.pow(10, e);
+      for (const m of mults) {
+        const step = Number((m * mag).toPrecision(10));
+        if (integerOnly && (!Number.isInteger(step) || step < 1)) continue;
+        const bottom = minFloor > 0 ? Math.floor(minFloor / step) * step : 0;
+        const top = Number((bottom + step * count).toPrecision(10));
+        if (top + 1e-9 < targetTop) continue;
+
+        const waste = (top - dataMax) / Math.max(span, 1e-9);
+        const countPenalty = count === 4 ? 0 : count === 5 ? 0.015 : 0.03;
+        const cleanPenalty =
+          m === 1 || m === 2 || m === 2.5 || m === 5 || m === 10 ? 0 : 0.01;
+        const score = waste + countPenalty + cleanPenalty;
+
+        if (!best || score < best.score) {
+          const ticks = Array.from({ length: count + 1 }, (_, i) =>
+            Number((bottom + step * i).toPrecision(10)),
+          );
+          best = { score, domain: [bottom, top], ticks };
+        }
+      }
+    }
+  }
+
+  if (best) return { domain: best.domain, ticks: best.ticks };
+  const fallbackTop = Math.ceil(targetTop);
+  const fallbackStep = (fallbackTop - minFloor) / 4;
+  return {
+    domain: [minFloor, fallbackTop],
+    ticks: [0, 1, 2, 3, 4].map((i) => Number((minFloor + fallbackStep * i).toPrecision(10))),
+  };
+}
+
+function buildTightSensorAxis(
+  rows: ChartRow[],
+  keys: string[],
+  fallbackKey: string,
+  integerOnly: boolean,
+  minPad: number,
+  defaultMax: number,
+): { domain: [number, number]; ticks: number[] } {
+  let minV = Number.POSITIVE_INFINITY;
+  let maxV = Number.NEGATIVE_INFINITY;
+  const activeKeys = keys.length > 0 ? keys : [fallbackKey];
+
+  for (const row of rows) {
+    for (const k of activeKeys) {
+      const v = row[k];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+    return buildNiceAxis(defaultMax, 0, integerOnly);
+  }
+  const span = Math.max(maxV - minV, minPad);
+  const pad = Math.max(minPad, integerOnly ? Math.ceil(span * 0.18) : span * 0.15);
+  const floor = Math.max(0, integerOnly ? Math.floor(minV - pad) : Math.floor((minV - pad) * 10) / 10);
+  const ceil = integerOnly ? Math.ceil(maxV + pad) : maxV + pad;
+  return buildNiceAxis(ceil, floor, integerOnly);
+}
+
+/**
+ * Centered triangular weighted moving average to soften bursty packet spikes
+ * while preserving trend peaks and endpoint alignment.
+ */
+function smoothNumericSeries(values: number[]): number[] {
+  const n = values.length;
+  if (n < 4) return values;
+  const weights = n >= 7 ? [1, 2, 3, 2, 1] : [1, 2, 1];
+  const half = Math.floor(weights.length / 2);
+  return values.map((_, i) => {
+    let sum = 0;
+    let wSum = 0;
+    for (let k = -half; k <= half; k++) {
+      const idx = i + k;
+      if (idx >= 0 && idx < n) {
+        const w = weights[k + half];
+        sum += values[idx] * w;
+        wSum += w;
+      }
+    }
+    return wSum > 0 ? Math.round(sum / wSum) : values[i];
+  });
+}
 
 const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
   chartRows,
@@ -170,6 +290,54 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
     return typeof ts === 'string' ? formatTooltipTime(ts, tz) : '';
   };
 
+  const tempAxis = useMemo(
+    () =>
+      buildTightSensorAxis(
+        chartRows,
+        tempKeys.map((k) => `t_${k}`),
+        'tempAvg',
+        true,
+        2,
+        60,
+      ),
+    [chartRows, tempKeys],
+  );
+
+  const powerAxis = useMemo(
+    () =>
+      buildTightSensorAxis(
+        chartRows,
+        powerKeys.map((k) => `p_${k}`),
+        'powerAvg',
+        false,
+        1,
+        50,
+      ),
+    [chartRows, powerKeys],
+  );
+
+  const speedAxis = useMemo(() => {
+    let maxV = 0;
+    for (const r of chartRows) {
+      const rx = typeof r.rxBps === 'number' ? r.rxBps : 0;
+      const tx = typeof r.txBps === 'number' ? r.txBps : 0;
+      if (rx > maxV) maxV = rx;
+      if (tx > maxV) maxV = tx;
+    }
+    return buildNiceAxis(maxV, 0);
+  }, [chartRows]);
+
+  const trafficAxis = useMemo(() => {
+    let maxV = 0;
+    for (const r of chartRows) {
+      const rx = typeof r.rxDeltaBytes === 'number' ? r.rxDeltaBytes : 0;
+      const tx = typeof r.txDeltaBytes === 'number' ? r.txDeltaBytes : 0;
+      if (rx > maxV) maxV = rx;
+      if (tx > maxV) maxV = tx;
+    }
+    return buildNiceAxis(maxV, 0);
+  }, [chartRows]);
+
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       {/* 1. CPU & Load */}
@@ -181,36 +349,46 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
             <ComposedChart data={chartRows} margin={CHART_MARGIN}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
-              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={24}
+              />
               <YAxis
                 yAxisId="pct"
                 domain={[0, 100]}
-                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                padding={{ top: 6, bottom: 4 }}
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
                 tickFormatter={(v) => `${v}%`}
-                width={40}
+                width={42}
               />
               <YAxis
                 yAxisId="load"
                 orientation="right"
                 domain={LOAD_AXIS_DOMAIN}
                 allowDecimals={false}
-                tick={{ fontSize: 11, fill: '#94a3b8' }}
-                width={34}
+                padding={{ top: 6, bottom: 4 }}
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                width={32}
               />
-              <Tooltip
-                labelFormatter={tooltipLabelFormatter}
-                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
-              />
+              <Tooltip labelFormatter={tooltipLabelFormatter} contentStyle={TOOLTIP_STYLE} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Area
                 yAxisId="pct"
                 type="monotone"
                 dataKey="cpuAvg"
                 name="CPU %"
-                stroke="#0ea5e9"
-                fill="#e0f2fe"
-                strokeWidth={1.8}
+                stroke="#0284c7"
+                fill="#bae6fd"
+                fillOpacity={0.35}
+                strokeWidth={2}
                 dot={false}
                 isAnimationActive={false}
               />
@@ -220,7 +398,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 dataKey="load1"
                 name="Load 1m"
                 stroke="#f59e0b"
-                strokeWidth={1.5}
+                strokeWidth={1.75}
                 dot={false}
                 isAnimationActive={false}
               />
@@ -230,7 +408,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 dataKey="load5"
                 name="Load 5m"
                 stroke="#8b5cf6"
-                strokeWidth={1.2}
+                strokeWidth={1.3}
                 strokeDasharray="4 2"
                 dot={false}
                 isAnimationActive={false}
@@ -249,18 +427,27 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={chartRows} margin={CHART_MARGIN}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
-              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={24}
+              />
               <YAxis
                 domain={[0, 100]}
-                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                padding={{ top: 6, bottom: 4 }}
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
                 tickFormatter={(v) => `${v}%`}
                 width={42}
               />
               <Tooltip
                 labelFormatter={tooltipLabelFormatter}
                 formatter={(val, name) => [`${val}%`, name]}
-                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                contentStyle={TOOLTIP_STYLE}
               />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Area
@@ -269,8 +456,8 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 name="物理内存 %"
                 stroke="#10b981"
                 fill="#d1fae5"
-                fillOpacity={0.5}
-                strokeWidth={1.8}
+                fillOpacity={0.38}
+                strokeWidth={2}
                 dot={false}
                 isAnimationActive={false}
               />
@@ -280,8 +467,8 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 name="磁盘用量 %"
                 stroke="#6366f1"
                 fill="#e0e7ff"
-                fillOpacity={0.35}
-                strokeWidth={1.8}
+                fillOpacity={0.28}
+                strokeWidth={2}
                 dot={false}
                 isAnimationActive={false}
               />
@@ -290,27 +477,37 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 3. Network Speed */}
+      {/* 3. Network Speed (smoothed curve; uses P95 on merged granularities, Mijia style) */}
       <div className="yd-card p-4">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold text-zinc-800">网络上下行速率</span>
-          <span className="text-xs text-zinc-400">平均吞吐速率</span>
+          <span className="text-xs text-zinc-400">平滑吞吐速率</span>
         </div>
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={chartRows} margin={CHART_MARGIN}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
-              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={24}
+              />
               <YAxis
-                domain={[0, 'auto']}
-                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                domain={speedAxis.domain}
+                ticks={speedAxis.ticks}
+                padding={{ top: 6, bottom: 4 }}
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
                 tickFormatter={(v) => formatBps(Number(v))}
                 width={74}
               />
               <Tooltip
                 labelFormatter={tooltipLabelFormatter}
                 formatter={(val, name) => [formatBps(Number(val)), name]}
-                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                contentStyle={TOOLTIP_STYLE}
               />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Area
@@ -318,21 +515,23 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                 dataKey="rxBps"
                 name="下行速率"
                 stroke="#10b981"
-                fill="#d1fae5"
-                fillOpacity={0.45}
-                strokeWidth={1.8}
+                fill="#a7f3d0"
+                fillOpacity={0.24}
+                strokeWidth={2}
                 dot={false}
+                connectNulls
                 isAnimationActive={false}
               />
               <Area
                 type="monotone"
                 dataKey="txBps"
                 name="上行速率"
-                stroke="#0ea5e9"
-                fill="#e0f2fe"
-                fillOpacity={0.45}
-                strokeWidth={1.8}
+                stroke="#0284c7"
+                fill="#bae6fd"
+                fillOpacity={0.24}
+                strokeWidth={2}
                 dot={false}
+                connectNulls
                 isAnimationActive={false}
               />
             </AreaChart>
@@ -340,7 +539,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       </div>
 
-      {/* 4. Network Traffic Consumption */}
+      {/* 4. Network Traffic Consumption (smoothed line chart, Mijia style) */}
       <div className="yd-card p-4">
         <div className="mb-3 flex items-center justify-between gap-2">
           <span className="text-sm font-semibold text-zinc-800">区间网络流量消耗</span>
@@ -352,41 +551,57 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartRows} margin={CHART_MARGIN}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
-              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+            <LineChart data={chartRows} margin={CHART_MARGIN}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={24}
+              />
               <YAxis
-                domain={[0, 'auto']}
-                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                domain={trafficAxis.domain}
+                ticks={trafficAxis.ticks}
+                padding={{ top: 6, bottom: 4 }}
+                tick={{ fontSize: 11, fill: '#71717a' }}
+                tickLine={false}
+                axisLine={false}
                 tickFormatter={(v) => formatBytes(Number(v))}
                 width={74}
               />
               <Tooltip
                 labelFormatter={tooltipLabelFormatter}
                 formatter={(val, name) => [formatBytes(Number(val)), name]}
-                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                contentStyle={TOOLTIP_STYLE}
               />
               <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Bar
+              <Line
+                type="monotone"
                 dataKey="rxDeltaBytes"
                 name="下行流量"
-                fill="#10b981"
-                radius={[3, 3, 0, 0]}
+                stroke="#10b981"
+                strokeWidth={2}
+                dot={false}
+                connectNulls
                 isAnimationActive={false}
               />
-              <Bar
+              <Line
+                type="monotone"
                 dataKey="txDeltaBytes"
                 name="上行流量"
-                fill="#0ea5e9"
-                radius={[3, 3, 0, 0]}
+                stroke="#0284c7"
+                strokeWidth={2}
+                dot={false}
+                connectNulls
                 isAnimationActive={false}
               />
-            </BarChart>
+            </LineChart>
           </ResponsiveContainer>
         </div>
       </div>
 
-      {/* 5. Conditional Hardware Temperature Chart */}
+      {/* 5. Conditional Hardware Temperature Chart (tight dynamic floor, not forced to 0) */}
       {showTempChart && (
         <div className="yd-card p-4">
           <div className="mb-3 flex items-center justify-between">
@@ -396,17 +611,28 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
           <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={chartRows} margin={CHART_MARGIN}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
-                <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={24}
+                />
                 <YAxis
-                  tick={{ fontSize: 11, fill: '#94a3b8' }}
-                  tickFormatter={(v) => `${v}°`}
-                  width={40}
+                  domain={tempAxis.domain}
+                  ticks={tempAxis.ticks}
+                  padding={{ top: 6, bottom: 4 }}
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v) => `${v} ℃`}
+                  width={48}
                 />
                 <Tooltip
                   labelFormatter={tooltipLabelFormatter}
-                  formatter={(val, name) => [`${val} °C`, name]}
-                  contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                  formatter={(val, name) => [`${val} ℃`, name]}
+                  contentStyle={TOOLTIP_STYLE}
                 />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
                 {tempKeys.length > 0 ? (
@@ -417,9 +643,9 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                       dataKey={`t_${k}`}
                       name={k}
                       stroke={SENSOR_COLORS[idx % SENSOR_COLORS.length]}
-                      strokeWidth={1.7}
+                      strokeWidth={1.85}
                       dot={false}
-                      connectNulls={false}
+                      connectNulls
                       isAnimationActive={false}
                     />
                   ))
@@ -429,9 +655,9 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                     dataKey="tempAvg"
                     name="主温度"
                     stroke="#f59e0b"
-                    strokeWidth={1.8}
+                    strokeWidth={2}
                     dot={false}
-                    connectNulls={false}
+                    connectNulls
                     isAnimationActive={false}
                   />
                 )}
@@ -441,7 +667,7 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
         </div>
       )}
 
-      {/* 6. Conditional Hardware Power Chart */}
+      {/* 6. Conditional Hardware Power Chart (tight dynamic floor, Mijia style) */}
       {showPowerChart && (
         <div className="yd-card p-4">
           <div className="mb-3 flex items-center justify-between">
@@ -451,17 +677,28 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
           <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={chartRows} margin={CHART_MARGIN}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
-                <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={24}
+                />
                 <YAxis
-                  tick={{ fontSize: 11, fill: '#94a3b8' }}
-                  tickFormatter={(v) => `${v}W`}
-                  width={46}
+                  domain={powerAxis.domain}
+                  ticks={powerAxis.ticks}
+                  padding={{ top: 6, bottom: 4 }}
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v) => `${v} W`}
+                  width={52}
                 />
                 <Tooltip
                   labelFormatter={tooltipLabelFormatter}
                   formatter={(val, name) => [`${val} W`, name]}
-                  contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                  contentStyle={TOOLTIP_STYLE}
                 />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
                 {powerKeys.length > 0 ? (
@@ -472,9 +709,9 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                       dataKey={`p_${k}`}
                       name={k}
                       stroke={SENSOR_COLORS[idx % SENSOR_COLORS.length]}
-                      strokeWidth={1.7}
+                      strokeWidth={1.85}
                       dot={false}
-                      connectNulls={false}
+                      connectNulls
                       isAnimationActive={false}
                     />
                   ))
@@ -483,10 +720,10 @@ const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
                     type="monotone"
                     dataKey="powerAvg"
                     name="总功率"
-                    stroke="#0ea5e9"
-                    strokeWidth={1.8}
+                    stroke="#0284c7"
+                    strokeWidth={2}
                     dot={false}
-                    connectNulls={false}
+                    connectNulls
                     isAnimationActive={false}
                   />
                 )}
@@ -648,7 +885,16 @@ export default function ProbeDetailPage() {
   const chartRows = useMemo(() => {
     const pts = historyData?.points ?? [];
     const gran = historyData?.granularity ?? 'minute';
-    return pts.map((p) => {
+    const rxBpsSmoothed = smoothNumericSeries(
+      pts.map((p) => (gran !== 'raw' && p.net_rx_bps_p95 > 0 ? p.net_rx_bps_p95 : p.net_rx_bps_avg)),
+    );
+    const txBpsSmoothed = smoothNumericSeries(
+      pts.map((p) => (gran !== 'raw' && p.net_tx_bps_p95 > 0 ? p.net_tx_bps_p95 : p.net_tx_bps_avg)),
+    );
+    const rxDeltaSmoothed = smoothNumericSeries(pts.map((p) => p.net_rx_bytes_delta));
+    const txDeltaSmoothed = smoothNumericSeries(pts.map((p) => p.net_tx_bytes_delta));
+
+    return pts.map((p, idx) => {
       const row: Record<string, string | number | null | undefined> = {
         ts: p.ts,
         label: formatChartTick(p.ts, gran, tz),
@@ -661,10 +907,10 @@ export default function ProbeDetailPage() {
         memUsedGiB: Number((p.mem_used_bytes / 1024 ** 3).toFixed(2)),
         diskPct: Number(formatPercent(p.disk_used_bytes, p.disk_total_bytes).toFixed(1)),
         diskUsedGB: Number((p.disk_used_bytes / 1e9).toFixed(2)),
-        rxBps: p.net_rx_bps_avg,
-        txBps: p.net_tx_bps_avg,
-        rxDeltaBytes: p.net_rx_bytes_delta,
-        txDeltaBytes: p.net_tx_bytes_delta,
+        rxBps: rxBpsSmoothed[idx],
+        txBps: txBpsSmoothed[idx],
+        rxDeltaBytes: rxDeltaSmoothed[idx],
+        txDeltaBytes: txDeltaSmoothed[idx],
         tempAvg: p.temp_c_avg ?? null,
         powerAvg: p.power_w_avg ?? null,
       };
@@ -727,6 +973,22 @@ export default function ProbeDetailPage() {
     ? node.sensors?.powers?.find((p) => /amdgpu|nvidia|gpu|ppt/i.test(`${p.key} ${p.label}`))?.value_w
     : undefined;
 
+  const cpuFullText = [
+    node.system.cpu_model || '',
+    node.system.cpu_cores > 0 ? `(${node.system.cpu_cores} 核)` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const osFullText = [
+    node.system.os_distro || 'Linux',
+    node.system.kernel_version ? `· ${node.system.kernel_version}` : '',
+    node.system.arch ? `(${node.system.arch})` : '',
+    node.system.virtualization ? `· ${node.system.virtualization}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const memFullText = `${node.online ? `${formatBytes(node.stats.mem_used_bytes)} / ` : ''}${formatBytes(node.stats.mem_total_bytes)}`;
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -742,10 +1004,14 @@ export default function ProbeDetailPage() {
                   node.online ? 'bg-emerald-500' : 'bg-zinc-300'
                 }`}
               />
-              <span className="inline-flex shrink-0 items-center" title={locFull}>
-                <FlagIcon location={node.location} />
-              </span>
-              <h1 className="truncate text-lg sm:text-xl font-semibold text-zinc-800">{node.name}</h1>
+              <HoverTooltip content={locFull} disabled={!locFull}>
+                <span className="inline-flex shrink-0 items-center">
+                  <FlagIcon location={node.location} />
+                </span>
+              </HoverTooltip>
+              <HoverTooltip content={node.name} onlyWhenTruncated>
+                <h1 className="truncate text-lg sm:text-xl font-semibold text-zinc-800">{node.name}</h1>
+              </HoverTooltip>
               <span className="font-mono text-xs text-zinc-400">({node.node_id})</span>
             </div>
             <p className="mt-0.5 text-xs text-zinc-500">
@@ -834,15 +1100,22 @@ export default function ProbeDetailPage() {
                   </div>
                 )}
               </div>
-              <div className="mt-1 font-mono font-medium text-zinc-800">
-                {node.system.cpu_model || '—'}
-                {node.system.cpu_cores > 0 && (
-                  <>
-                    {' '}
-                    ({node.system.cpu_cores} <span className="font-sans">核</span>)
-                  </>
-                )}
-              </div>
+              <HoverTooltip
+                content={cpuFullText}
+                maxWidth={420}
+                disabled={!cpuFullText}
+                onlyWhenTruncated
+              >
+                <div className="mt-1 truncate font-mono font-medium text-zinc-800">
+                  {node.system.cpu_model || '—'}
+                  {node.system.cpu_cores > 0 && (
+                    <>
+                      {' '}
+                      ({node.system.cpu_cores} <span className="font-sans">核</span>)
+                    </>
+                  )}
+                </div>
+              </HoverTooltip>
             </div>
 
             {/* GPU Card with inline GPU temp & GPU power */}
@@ -866,32 +1139,37 @@ export default function ProbeDetailPage() {
                   </div>
                 )}
               </div>
-              <div className="mt-1 font-mono font-medium text-zinc-800">
-                {node.system.gpu_model || '—'}
-              </div>
+              <HoverTooltip
+                content={node.system.gpu_model}
+                maxWidth={420}
+                disabled={!node.system.gpu_model}
+                onlyWhenTruncated
+              >
+                <div className="mt-1 truncate font-mono font-medium text-zinc-800">
+                  {node.system.gpu_model || '—'}
+                </div>
+              </HoverTooltip>
             </div>
 
             {/* OS & Kernel with OS Logo (+ virtualization only on VMs/containers) */}
             <div className="yd-panel-subtle px-3 py-2.5">
               <div className="text-zinc-400">操作系统与内核</div>
-              <div className="mt-1 flex items-center gap-1.5 font-mono font-medium text-zinc-800">
+              <div className="mt-1 flex min-w-0 items-center gap-1.5 font-mono font-medium text-zinc-800">
                 <OsIcon distro={node.system.os_distro} />
-                <span className="truncate">
-                  {node.system.os_distro || 'Linux'}
-                  {node.system.kernel_version ? ` · ${node.system.kernel_version}` : ''}
-                  {node.system.arch ? ` (${node.system.arch})` : ''}
-                  {node.system.virtualization ? ` · ${node.system.virtualization}` : ''}
-                </span>
+                <HoverTooltip content={osFullText} maxWidth={420} onlyWhenTruncated>
+                  <span className="truncate">{osFullText}</span>
+                </HoverTooltip>
               </div>
             </div>
 
             {/* Physical RAM */}
             <div className="yd-panel-subtle px-3 py-2.5">
               <div className="text-zinc-400">物理内存</div>
-              <div className="mt-1 font-mono font-medium text-zinc-800">
-                {node.online ? `${formatBytes(node.stats.mem_used_bytes)} / ` : ''}
-                {formatBytes(node.stats.mem_total_bytes)}
-              </div>
+              <HoverTooltip content={memFullText} maxWidth={360} onlyWhenTruncated>
+                <div className="mt-1 truncate font-mono font-medium text-zinc-800">
+                  {memFullText}
+                </div>
+              </HoverTooltip>
             </div>
           </div>
         </div>
@@ -906,23 +1184,24 @@ export default function ProbeDetailPage() {
           <div className="space-y-2 text-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-zinc-400">位置</span>
-              <span
-                className="inline-flex items-center gap-1.5 font-medium text-zinc-800"
-                title={locFull}
-              >
-                <FlagIcon location={node.location} />
-                {subRegion && <span>{subRegion}</span>}
-                {node.location.is_custom && (
-                  <span className="text-[10px] text-sky-600">(手动)</span>
-                )}
-              </span>
+              <HoverTooltip content={locFull} disabled={!locFull}>
+                <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800">
+                  <FlagIcon location={node.location} />
+                  {subRegion && <span>{subRegion}</span>}
+                  {node.location.is_custom && (
+                    <span className="text-[10px] text-sky-600">(手动)</span>
+                  )}
+                </span>
+              </HoverTooltip>
             </div>
             {node.location.asn && (
               <div className="flex items-center justify-between gap-3">
                 <span className="shrink-0 text-zinc-400">运营商 / ASN</span>
-                <span className="truncate font-mono text-zinc-700" title={node.location.asn}>
-                  {node.location.asn}
-                </span>
+                <HoverTooltip content={node.location.asn} maxWidth={360} onlyWhenTruncated>
+                  <span className="truncate font-mono text-zinc-700">
+                    {node.location.asn}
+                  </span>
+                </HoverTooltip>
               </div>
             )}
 
@@ -956,26 +1235,28 @@ export default function ProbeDetailPage() {
                     <span className="font-mono text-zinc-700 truncate">
                       {revealV4 && node.public_ipv4 ? node.public_ipv4 : node.location.ipv4_masked}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => copyPublicIP('v4')}
-                      className="yd-btn-icon p-1 shrink-0"
-                      title="复制公网 IPv4"
-                    >
-                      {copiedIp === 'v4' ? (
-                        <Check className="h-3 w-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRevealV4((v) => !v)}
-                      className="yd-btn-icon p-1 shrink-0"
-                      title={revealV4 ? '隐藏 IPv4 明文' : '显示 IPv4 明文'}
-                    >
-                      {revealV4 ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                    </button>
+                    <HoverTooltip content="复制公网 IPv4">
+                      <button
+                        type="button"
+                        onClick={() => copyPublicIP('v4')}
+                        className="yd-btn-icon p-1 shrink-0"
+                      >
+                        {copiedIp === 'v4' ? (
+                          <Check className="h-3 w-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    </HoverTooltip>
+                    <HoverTooltip content={revealV4 ? '隐藏 IPv4 明文' : '显示 IPv4 明文'}>
+                      <button
+                        type="button"
+                        onClick={() => setRevealV4((v) => !v)}
+                        className="yd-btn-icon p-1 shrink-0"
+                      >
+                        {revealV4 ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      </button>
+                    </HoverTooltip>
                   </div>
                 </div>
               )}
@@ -991,26 +1272,28 @@ export default function ProbeDetailPage() {
                     >
                       {revealV6 && node.public_ipv6 ? node.public_ipv6 : node.location.ipv6_masked}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => copyPublicIP('v6')}
-                      className="yd-btn-icon p-1 shrink-0"
-                      title="复制公网 IPv6"
-                    >
-                      {copiedIp === 'v6' ? (
-                        <Check className="h-3 w-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRevealV6((v) => !v)}
-                      className="yd-btn-icon p-1 shrink-0"
-                      title={revealV6 ? '隐藏 IPv6 明文' : '显示 IPv6 明文'}
-                    >
-                      {revealV6 ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                    </button>
+                    <HoverTooltip content="复制公网 IPv6">
+                      <button
+                        type="button"
+                        onClick={() => copyPublicIP('v6')}
+                        className="yd-btn-icon p-1 shrink-0"
+                      >
+                        {copiedIp === 'v6' ? (
+                          <Check className="h-3 w-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    </HoverTooltip>
+                    <HoverTooltip content={revealV6 ? '隐藏 IPv6 明文' : '显示 IPv6 明文'}>
+                      <button
+                        type="button"
+                        onClick={() => setRevealV6((v) => !v)}
+                        className="yd-btn-icon p-1 shrink-0"
+                      >
+                        {revealV6 ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      </button>
+                    </HoverTooltip>
                   </div>
                 </div>
               )}

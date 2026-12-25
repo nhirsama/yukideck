@@ -50,6 +50,8 @@ type ProbeMetricHourly struct {
 	PowerWAvg       *float32
 	PowerWMax       *float32
 	Sensors         []byte
+	NetRxBpsP95     int64
+	NetTxBpsP95     int64
 }
 
 type ProbeMetricSample struct {
@@ -77,6 +79,8 @@ type ProbeMetricSample struct {
 	PowerWAvg       *float32
 	PowerWMax       *float32
 	Sensors         []byte
+	NetRxBpsP95     int64
+	NetTxBpsP95     int64
 }
 
 type ProbeNode struct {

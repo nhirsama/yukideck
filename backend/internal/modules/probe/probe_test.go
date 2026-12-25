@@ -708,3 +708,18 @@ func TestSingleScopedAPIKeyReportsGPUModel(t *testing.T) {
 		t.Fatalf("expected GPUModel saved, got %q", detail.Node.System.GPUModel)
 	}
 }
+
+func TestPercentile95Calculation(t *testing.T) {
+	// 20 values: 19 normal samples (10..190) + 1 spike (10000); P95 drops the top 5% (1 item) -> 190.
+	vals := make([]int64, 0, 20)
+	for i := int64(1); i <= 19; i++ {
+		vals = append(vals, i*10)
+	}
+	vals = append(vals, 10_000)
+	if got := percentile95Int64(vals); got != 190 {
+		t.Fatalf("expected P95=190, got %d", got)
+	}
+	if got := percentile95Int64([]int64{42}); got != 42 {
+		t.Fatalf("expected single-element P95=42, got %d", got)
+	}
+}

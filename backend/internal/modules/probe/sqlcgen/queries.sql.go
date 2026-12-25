@@ -219,7 +219,7 @@ func (q *Queries) InsertNode(ctx context.Context, arg InsertNodeParams) (ProbeNo
 }
 
 const listAllMetricHourly = `-- name: ListAllMetricHourly :many
-SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1_avg, load_1_max, load_5_avg, load_15_avg, mem_used_avg, mem_used_max, mem_total_bytes, disk_used_avg, disk_used_max, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors
+SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1_avg, load_1_max, load_5_avg, load_15_avg, mem_used_avg, mem_used_max, mem_total_bytes, disk_used_avg, disk_used_max, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors, net_rx_bps_p95, net_tx_bps_p95
 FROM probe_metric_hourly
 WHERE user_id = $1 AND node_id = $2
 ORDER BY bucket_at ASC
@@ -267,6 +267,8 @@ func (q *Queries) ListAllMetricHourly(ctx context.Context, arg ListAllMetricHour
 			&i.PowerWAvg,
 			&i.PowerWMax,
 			&i.Sensors,
+			&i.NetRxBpsP95,
+			&i.NetTxBpsP95,
 		); err != nil {
 			return nil, err
 		}
@@ -279,7 +281,7 @@ func (q *Queries) ListAllMetricHourly(ctx context.Context, arg ListAllMetricHour
 }
 
 const listMetricHourly = `-- name: ListMetricHourly :many
-SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1_avg, load_1_max, load_5_avg, load_15_avg, mem_used_avg, mem_used_max, mem_total_bytes, disk_used_avg, disk_used_max, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors
+SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1_avg, load_1_max, load_5_avg, load_15_avg, mem_used_avg, mem_used_max, mem_total_bytes, disk_used_avg, disk_used_max, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors, net_rx_bps_p95, net_tx_bps_p95
 FROM probe_metric_hourly
 WHERE user_id = $1 AND node_id = $2 AND bucket_at >= $3 AND bucket_at <= $4
 ORDER BY bucket_at ASC
@@ -334,6 +336,8 @@ func (q *Queries) ListMetricHourly(ctx context.Context, arg ListMetricHourlyPara
 			&i.PowerWAvg,
 			&i.PowerWMax,
 			&i.Sensors,
+			&i.NetRxBpsP95,
+			&i.NetTxBpsP95,
 		); err != nil {
 			return nil, err
 		}
@@ -346,7 +350,7 @@ func (q *Queries) ListMetricHourly(ctx context.Context, arg ListMetricHourlyPara
 }
 
 const listMetricSamples = `-- name: ListMetricSamples :many
-SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1, load_5, load_15, mem_used_bytes, mem_total_bytes, disk_used_bytes, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors
+SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1, load_5, load_15, mem_used_bytes, mem_total_bytes, disk_used_bytes, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors, net_rx_bps_p95, net_tx_bps_p95
 FROM probe_metric_samples
 WHERE user_id = $1 AND node_id = $2 AND bucket_at >= $3 AND bucket_at <= $4
 ORDER BY bucket_at ASC
@@ -398,6 +402,8 @@ func (q *Queries) ListMetricSamples(ctx context.Context, arg ListMetricSamplesPa
 			&i.PowerWAvg,
 			&i.PowerWMax,
 			&i.Sensors,
+			&i.NetRxBpsP95,
+			&i.NetTxBpsP95,
 		); err != nil {
 			return nil, err
 		}
@@ -475,7 +481,7 @@ func (q *Queries) ListNodesByUser(ctx context.Context, userID int64) ([]ProbeNod
 }
 
 const listSamplesForRollup = `-- name: ListSamplesForRollup :many
-SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1, load_5, load_15, mem_used_bytes, mem_total_bytes, disk_used_bytes, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors
+SELECT user_id, node_id, bucket_at, sample_count, cpu_pct_avg, cpu_pct_max, load_1, load_5, load_15, mem_used_bytes, mem_total_bytes, disk_used_bytes, disk_total_bytes, net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max, net_rx_bytes_delta, net_tx_bytes_delta, temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors, net_rx_bps_p95, net_tx_bps_p95
 FROM probe_metric_samples
 WHERE bucket_at >= $1 AND bucket_at < $2
 ORDER BY user_id ASC, node_id ASC, bucket_at ASC
@@ -520,6 +526,8 @@ func (q *Queries) ListSamplesForRollup(ctx context.Context, arg ListSamplesForRo
 			&i.PowerWAvg,
 			&i.PowerWMax,
 			&i.Sensors,
+			&i.NetRxBpsP95,
+			&i.NetTxBpsP95,
 		); err != nil {
 			return nil, err
 		}
@@ -741,16 +749,16 @@ INSERT INTO probe_metric_hourly (
     user_id, node_id, bucket_at, sample_count,
     cpu_pct_avg, cpu_pct_max, load_1_avg, load_1_max, load_5_avg, load_15_avg,
     mem_used_avg, mem_used_max, mem_total_bytes, disk_used_avg, disk_used_max, disk_total_bytes,
-    net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max,
+    net_rx_bps_avg, net_rx_bps_p95, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_p95, net_tx_bps_max,
     net_rx_bytes_delta, net_tx_bytes_delta,
     temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors
 ) VALUES (
     $1, $2, $3, $4,
     $5, $6, $7, $8, $9, $10,
     $11, $12, $13, $14, $15, $16,
-    $17, $18, $19, $20,
-    $21, $22,
-    $23, $24, $25, $26, $27
+    $17, $18, $19, $20, $21, $22,
+    $23, $24,
+    $25, $26, $27, $28, $29
 )
 ON CONFLICT (user_id, node_id, bucket_at) DO UPDATE SET
     sample_count       = EXCLUDED.sample_count,
@@ -767,8 +775,10 @@ ON CONFLICT (user_id, node_id, bucket_at) DO UPDATE SET
     disk_used_max      = EXCLUDED.disk_used_max,
     disk_total_bytes   = EXCLUDED.disk_total_bytes,
     net_rx_bps_avg     = EXCLUDED.net_rx_bps_avg,
+    net_rx_bps_p95     = EXCLUDED.net_rx_bps_p95,
     net_rx_bps_max     = EXCLUDED.net_rx_bps_max,
     net_tx_bps_avg     = EXCLUDED.net_tx_bps_avg,
+    net_tx_bps_p95     = EXCLUDED.net_tx_bps_p95,
     net_tx_bps_max     = EXCLUDED.net_tx_bps_max,
     net_rx_bytes_delta = EXCLUDED.net_rx_bytes_delta,
     net_tx_bytes_delta = EXCLUDED.net_tx_bytes_delta,
@@ -797,8 +807,10 @@ type UpsertMetricHourlyParams struct {
 	DiskUsedMax     int64
 	DiskTotalBytes  int64
 	NetRxBpsAvg     int64
+	NetRxBpsP95     int64
 	NetRxBpsMax     int64
 	NetTxBpsAvg     int64
+	NetTxBpsP95     int64
 	NetTxBpsMax     int64
 	NetRxBytesDelta int64
 	NetTxBytesDelta int64
@@ -828,8 +840,10 @@ func (q *Queries) UpsertMetricHourly(ctx context.Context, arg UpsertMetricHourly
 		arg.DiskUsedMax,
 		arg.DiskTotalBytes,
 		arg.NetRxBpsAvg,
+		arg.NetRxBpsP95,
 		arg.NetRxBpsMax,
 		arg.NetTxBpsAvg,
+		arg.NetTxBpsP95,
 		arg.NetTxBpsMax,
 		arg.NetRxBytesDelta,
 		arg.NetTxBytesDelta,
@@ -847,16 +861,16 @@ INSERT INTO probe_metric_samples (
     user_id, node_id, bucket_at, sample_count,
     cpu_pct_avg, cpu_pct_max, load_1, load_5, load_15,
     mem_used_bytes, mem_total_bytes, disk_used_bytes, disk_total_bytes,
-    net_rx_bps_avg, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_max,
+    net_rx_bps_avg, net_rx_bps_p95, net_rx_bps_max, net_tx_bps_avg, net_tx_bps_p95, net_tx_bps_max,
     net_rx_bytes_delta, net_tx_bytes_delta,
     temp_c_avg, temp_c_max, power_w_avg, power_w_max, sensors
 ) VALUES (
     $1, $2, $3, $4,
     $5, $6, $7, $8, $9,
     $10, $11, $12, $13,
-    $14, $15, $16, $17,
-    $18, $19,
-    $20, $21, $22, $23, $24
+    $14, $15, $16, $17, $18, $19,
+    $20, $21,
+    $22, $23, $24, $25, $26
 )
 ON CONFLICT (user_id, node_id, bucket_at) DO UPDATE SET
     sample_count       = probe_metric_samples.sample_count + EXCLUDED.sample_count,
@@ -870,8 +884,10 @@ ON CONFLICT (user_id, node_id, bucket_at) DO UPDATE SET
     disk_used_bytes    = EXCLUDED.disk_used_bytes,
     disk_total_bytes   = EXCLUDED.disk_total_bytes,
     net_rx_bps_avg     = ((probe_metric_samples.net_rx_bps_avg * probe_metric_samples.sample_count) + (EXCLUDED.net_rx_bps_avg * EXCLUDED.sample_count)) / (probe_metric_samples.sample_count + EXCLUDED.sample_count),
+    net_rx_bps_p95     = GREATEST(probe_metric_samples.net_rx_bps_p95, EXCLUDED.net_rx_bps_p95),
     net_rx_bps_max     = GREATEST(probe_metric_samples.net_rx_bps_max, EXCLUDED.net_rx_bps_max),
     net_tx_bps_avg     = ((probe_metric_samples.net_tx_bps_avg * probe_metric_samples.sample_count) + (EXCLUDED.net_tx_bps_avg * EXCLUDED.sample_count)) / (probe_metric_samples.sample_count + EXCLUDED.sample_count),
+    net_tx_bps_p95     = GREATEST(probe_metric_samples.net_tx_bps_p95, EXCLUDED.net_tx_bps_p95),
     net_tx_bps_max     = GREATEST(probe_metric_samples.net_tx_bps_max, EXCLUDED.net_tx_bps_max),
     net_rx_bytes_delta = probe_metric_samples.net_rx_bytes_delta + EXCLUDED.net_rx_bytes_delta,
     net_tx_bytes_delta = probe_metric_samples.net_tx_bytes_delta + EXCLUDED.net_tx_bytes_delta,
@@ -897,8 +913,10 @@ type UpsertMetricSampleParams struct {
 	DiskUsedBytes   int64
 	DiskTotalBytes  int64
 	NetRxBpsAvg     int64
+	NetRxBpsP95     int64
 	NetRxBpsMax     int64
 	NetTxBpsAvg     int64
+	NetTxBpsP95     int64
 	NetTxBpsMax     int64
 	NetRxBytesDelta int64
 	NetTxBytesDelta int64
@@ -925,8 +943,10 @@ func (q *Queries) UpsertMetricSample(ctx context.Context, arg UpsertMetricSample
 		arg.DiskUsedBytes,
 		arg.DiskTotalBytes,
 		arg.NetRxBpsAvg,
+		arg.NetRxBpsP95,
 		arg.NetRxBpsMax,
 		arg.NetTxBpsAvg,
+		arg.NetTxBpsP95,
 		arg.NetTxBpsMax,
 		arg.NetRxBytesDelta,
 		arg.NetTxBytesDelta,
