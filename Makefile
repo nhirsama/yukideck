@@ -1,4 +1,4 @@
-.PHONY: dev-backend dev-frontend build-frontend build-embed build-api build-collector sqlc types gen update-prices test clean
+.PHONY: dev-backend dev-frontend build-frontend build-embed build-api build-collector build-probe sqlc types gen update-prices test clean
 
 VERSION ?= dev
 LDFLAGS := -s -w -X yukideck/internal/app.Version=$(VERSION)
@@ -37,6 +37,9 @@ build-api:
 
 build-collector:
 	cargo build --release --manifest-path collector/Cargo.toml
+
+build-probe:
+	cargo build --release --manifest-path probe/Cargo.toml
 
 test:
 	cd backend && go test ./... -v

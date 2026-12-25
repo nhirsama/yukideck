@@ -5,6 +5,7 @@
 /frontend/dist/
 /frontend/node_modules/
 /collector/target/
+/probe/target/
 
 # Env & local secrets
 .env

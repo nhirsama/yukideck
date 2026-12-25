@@ -73,3 +73,10 @@ packages:
     type_mappings:
       time.Time: "string"
     output_path: "../frontend/src/modules/mijia/api.gen.ts"
+
+  - path: "yukideck/internal/modules/probe"
+    include_files:
+      - "dto.go"
+    type_mappings:
+      time.Time: "string"
+    output_path: "../frontend/src/modules/probe/api.gen.ts"

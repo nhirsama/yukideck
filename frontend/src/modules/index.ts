@@ -6,6 +6,7 @@ import { assetsModule } from './assets';
 import { clipboardModule } from './clipboard';
 import { screenTimeModule } from './screen_time';
 import { mijiaModule } from './mijia';
+import { probeModule } from './probe';
 
 /**
  * Single frontend module registry.
@@ -19,4 +20,5 @@ export const registeredModules: FrontendModule[] = [
   clipboardModule,
   screenTimeModule,
   mijiaModule,
+  probeModule,
 ];

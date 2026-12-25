@@ -1,0 +1,1212 @@
+import { memo, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ComposedChart,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Cpu,
+  Download,
+  Eye,
+  EyeOff,
+  Globe,
+  HardDrive,
+  Pencil,
+  RotateCcw,
+  Thermometer,
+  Trash2,
+  Zap,
+} from 'lucide-react';
+import { DatePicker } from '@/components/DatePicker';
+import { coreApi } from '@/core/api';
+import { getDateOffsetISOInTimezone, useUserTimezone } from '@/core/timezone';
+import {
+  probeApi,
+  subscribeProbeStream,
+  type HistoryRange,
+  type NodeDetailResponse,
+  type ProbeStreamEvent,
+} from './api';
+import {
+  formatBps,
+  formatBytes,
+  formatDiskBytes,
+  formatDiskKind,
+  formatLocationLabel,
+  formatPercent,
+  formatRelativeSeen,
+  formatUptime,
+} from './format';
+import {
+  DeleteNodeModal,
+  InstallProbeModal,
+  NodeFormModal,
+  TrafficCalibrationModal,
+} from './ProbeModals';
+import { FlagIcon, formatRegionWithoutCountry } from './FlagIcon';
+import { OsIcon } from './OsIcon';
+
+const RANGE_OPTIONS: { value: HistoryRange; label: string }[] = [
+  { value: '1h', label: '近 1 小时' },
+  { value: '6h', label: '近 6 小时' },
+  { value: '24h', label: '近 24 小时' },
+  { value: '7d', label: '近 7 天' },
+];
+
+const GRANULARITY_LABELS: Record<string, string> = {
+  raw: '实时秒级',
+  minute: '每分钟',
+  '15m': '每 15 分钟',
+  hour: '每小时',
+  day: '按天',
+};
+
+function computePresetDates(range: HistoryRange, tz: string): { start: string; end: string } {
+  const today = getDateOffsetISOInTimezone(0, tz);
+  switch (range) {
+    case '1h':
+    case '6h':
+      return { start: today, end: today };
+    case '24h':
+      return { start: getDateOffsetISOInTimezone(-1, tz), end: today };
+    case '7d':
+      return { start: getDateOffsetISOInTimezone(-6, tz), end: today };
+    case '30d':
+      return { start: getDateOffsetISOInTimezone(-29, tz), end: today };
+    case '90d':
+      return { start: getDateOffsetISOInTimezone(-89, tz), end: today };
+    case '1y':
+      return { start: getDateOffsetISOInTimezone(-364, tz), end: today };
+    case 'all':
+      return { start: '', end: today };
+  }
+}
+
+const SENSOR_COLORS = ['#0ea5e9', '#f59e0b', '#10b981', '#8b5cf6', '#ef4444', '#ec4899', '#14b8a6'];
+const EMPTY_KEYS: string[] = [];
+
+function formatChartTick(iso: string, granularity: string, tz: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  if (granularity === 'day') {
+    return d.toLocaleDateString('zh-CN', { timeZone: tz, month: '2-digit', day: '2-digit' });
+  }
+  if (granularity === 'hour' || granularity === '15m') {
+    return d.toLocaleString('zh-CN', {
+      timeZone: tz,
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+  return d.toLocaleTimeString('zh-CN', {
+    timeZone: tz,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: granularity === 'raw' ? '2-digit' : undefined,
+    hour12: false,
+  });
+}
+
+function formatTooltipTime(iso: string, tz: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+type ChartRow = Record<string, string | number | null | undefined>;
+
+const LOAD_AXIS_DOMAIN: [number, (dataMax: number) => number] = [
+  0,
+  (dataMax: number) => Math.max(1, Math.ceil((Number.isFinite(dataMax) ? dataMax : 0) * 1.2)),
+];
+const CHART_MARGIN = { top: 12, right: 10, left: 4, bottom: 0 };
+
+const ProbeHistoryCharts = memo(function ProbeHistoryCharts({
+  chartRows,
+  tz,
+  totals,
+  tempKeys,
+  powerKeys,
+  showTempChart,
+  showPowerChart,
+}: {
+  chartRows: ChartRow[];
+  tz: string;
+  totals?: { rx_bytes_delta: number; tx_bytes_delta: number };
+  tempKeys: string[];
+  powerKeys: string[];
+  showTempChart: boolean;
+  showPowerChart: boolean;
+}) {
+  const tooltipLabelFormatter = (_: unknown, payload: ReadonlyArray<{ payload?: ChartRow }>) => {
+    const ts = payload?.[0]?.payload?.ts;
+    return typeof ts === 'string' ? formatTooltipTime(ts, tz) : '';
+  };
+
+  return (
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {/* 1. CPU & Load */}
+      <div className="yd-card p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <span className="text-sm font-semibold text-zinc-800">CPU 使用率与系统负载</span>
+          <span className="text-xs text-zinc-400">均值 % / Load 1·5</span>
+        </div>
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <ComposedChart data={chartRows} margin={CHART_MARGIN}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <YAxis
+                yAxisId="pct"
+                domain={[0, 100]}
+                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                tickFormatter={(v) => `${v}%`}
+                width={40}
+              />
+              <YAxis
+                yAxisId="load"
+                orientation="right"
+                domain={LOAD_AXIS_DOMAIN}
+                allowDecimals={false}
+                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                width={34}
+              />
+              <Tooltip
+                labelFormatter={tooltipLabelFormatter}
+                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Area
+                yAxisId="pct"
+                type="monotone"
+                dataKey="cpuAvg"
+                name="CPU %"
+                stroke="#0ea5e9"
+                fill="#e0f2fe"
+                strokeWidth={1.8}
+                dot={false}
+                isAnimationActive={false}
+              />
+              <Line
+                yAxisId="load"
+                type="monotone"
+                dataKey="load1"
+                name="Load 1m"
+                stroke="#f59e0b"
+                strokeWidth={1.5}
+                dot={false}
+                isAnimationActive={false}
+              />
+              <Line
+                yAxisId="load"
+                type="monotone"
+                dataKey="load5"
+                name="Load 5m"
+                stroke="#8b5cf6"
+                strokeWidth={1.2}
+                strokeDasharray="4 2"
+                dot={false}
+                isAnimationActive={false}
+              />
+            </ComposedChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* 2. Physical RAM & Physical Disk Usage */}
+      <div className="yd-card p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <span className="text-sm font-semibold text-zinc-800">物理内存与磁盘用量</span>
+          <span className="text-xs text-zinc-400">占用率 %</span>
+        </div>
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={chartRows} margin={CHART_MARGIN}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <YAxis
+                domain={[0, 100]}
+                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                tickFormatter={(v) => `${v}%`}
+                width={42}
+              />
+              <Tooltip
+                labelFormatter={tooltipLabelFormatter}
+                formatter={(val, name) => [`${val}%`, name]}
+                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Area
+                type="monotone"
+                dataKey="memPct"
+                name="物理内存 %"
+                stroke="#10b981"
+                fill="#d1fae5"
+                fillOpacity={0.5}
+                strokeWidth={1.8}
+                dot={false}
+                isAnimationActive={false}
+              />
+              <Area
+                type="monotone"
+                dataKey="diskPct"
+                name="磁盘用量 %"
+                stroke="#6366f1"
+                fill="#e0e7ff"
+                fillOpacity={0.35}
+                strokeWidth={1.8}
+                dot={false}
+                isAnimationActive={false}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* 3. Network Speed */}
+      <div className="yd-card p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <span className="text-sm font-semibold text-zinc-800">网络上下行速率</span>
+          <span className="text-xs text-zinc-400">平均吞吐速率</span>
+        </div>
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={chartRows} margin={CHART_MARGIN}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <YAxis
+                domain={[0, 'auto']}
+                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                tickFormatter={(v) => formatBps(Number(v))}
+                width={74}
+              />
+              <Tooltip
+                labelFormatter={tooltipLabelFormatter}
+                formatter={(val, name) => [formatBps(Number(val)), name]}
+                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Area
+                type="monotone"
+                dataKey="rxBps"
+                name="下行速率"
+                stroke="#10b981"
+                fill="#d1fae5"
+                fillOpacity={0.45}
+                strokeWidth={1.8}
+                dot={false}
+                isAnimationActive={false}
+              />
+              <Area
+                type="monotone"
+                dataKey="txBps"
+                name="上行速率"
+                stroke="#0ea5e9"
+                fill="#e0f2fe"
+                fillOpacity={0.45}
+                strokeWidth={1.8}
+                dot={false}
+                isAnimationActive={false}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* 4. Network Traffic Consumption */}
+      <div className="yd-card p-4">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <span className="text-sm font-semibold text-zinc-800">区间网络流量消耗</span>
+          {totals && (
+            <span className="font-mono text-xs text-zinc-500">
+              ↓ {formatBytes(totals.rx_bytes_delta)} · ↑ {formatBytes(totals.tx_bytes_delta)}
+            </span>
+          )}
+        </div>
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={chartRows} margin={CHART_MARGIN}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+              <YAxis
+                domain={[0, 'auto']}
+                tick={{ fontSize: 11, fill: '#94a3b8' }}
+                tickFormatter={(v) => formatBytes(Number(v))}
+                width={74}
+              />
+              <Tooltip
+                labelFormatter={tooltipLabelFormatter}
+                formatter={(val, name) => [formatBytes(Number(val)), name]}
+                contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Bar
+                dataKey="rxDeltaBytes"
+                name="下行流量"
+                fill="#10b981"
+                radius={[3, 3, 0, 0]}
+                isAnimationActive={false}
+              />
+              <Bar
+                dataKey="txDeltaBytes"
+                name="上行流量"
+                fill="#0ea5e9"
+                radius={[3, 3, 0, 0]}
+                isAnimationActive={false}
+              />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* 5. Conditional Hardware Temperature Chart */}
+      {showTempChart && (
+        <div className="yd-card p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <span className="text-sm font-semibold text-zinc-800">硬件温度 (°C)</span>
+            <span className="text-xs text-zinc-400">自动探测传感器</span>
+          </div>
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={chartRows} margin={CHART_MARGIN}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
+                <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+                <YAxis
+                  tick={{ fontSize: 11, fill: '#94a3b8' }}
+                  tickFormatter={(v) => `${v}°`}
+                  width={40}
+                />
+                <Tooltip
+                  labelFormatter={tooltipLabelFormatter}
+                  formatter={(val, name) => [`${val} °C`, name]}
+                  contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                />
+                <Legend wrapperStyle={{ fontSize: 11 }} />
+                {tempKeys.length > 0 ? (
+                  tempKeys.map((k, idx) => (
+                    <Line
+                      key={k}
+                      type="monotone"
+                      dataKey={`t_${k}`}
+                      name={k}
+                      stroke={SENSOR_COLORS[idx % SENSOR_COLORS.length]}
+                      strokeWidth={1.7}
+                      dot={false}
+                      connectNulls={false}
+                      isAnimationActive={false}
+                    />
+                  ))
+                ) : (
+                  <Line
+                    type="monotone"
+                    dataKey="tempAvg"
+                    name="主温度"
+                    stroke="#f59e0b"
+                    strokeWidth={1.8}
+                    dot={false}
+                    connectNulls={false}
+                    isAnimationActive={false}
+                  />
+                )}
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Conditional Hardware Power Chart */}
+      {showPowerChart && (
+        <div className="yd-card p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <span className="text-sm font-semibold text-zinc-800">硬件功率 (W)</span>
+            <span className="text-xs text-zinc-400">hwmon / RAPL</span>
+          </div>
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={chartRows} margin={CHART_MARGIN}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#eef2f6" />
+                <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} minTickGap={24} />
+                <YAxis
+                  tick={{ fontSize: 11, fill: '#94a3b8' }}
+                  tickFormatter={(v) => `${v}W`}
+                  width={46}
+                />
+                <Tooltip
+                  labelFormatter={tooltipLabelFormatter}
+                  formatter={(val, name) => [`${val} W`, name]}
+                  contentStyle={{ fontSize: 12, borderRadius: 10, borderColor: '#e2e8f0' }}
+                />
+                <Legend wrapperStyle={{ fontSize: 11 }} />
+                {powerKeys.length > 0 ? (
+                  powerKeys.map((k, idx) => (
+                    <Line
+                      key={k}
+                      type="monotone"
+                      dataKey={`p_${k}`}
+                      name={k}
+                      stroke={SENSOR_COLORS[idx % SENSOR_COLORS.length]}
+                      strokeWidth={1.7}
+                      dot={false}
+                      connectNulls={false}
+                      isAnimationActive={false}
+                    />
+                  ))
+                ) : (
+                  <Line
+                    type="monotone"
+                    dataKey="powerAvg"
+                    name="总功率"
+                    stroke="#0ea5e9"
+                    strokeWidth={1.8}
+                    dot={false}
+                    connectNulls={false}
+                    isAnimationActive={false}
+                  />
+                )}
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+export default function ProbeDetailPage() {
+  const { nodeId = '' } = useParams<{ nodeId: string }>();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const tz = useUserTimezone();
+  const todayISO = getDateOffsetISOInTimezone(0, tz);
+
+  const [preset, setPreset] = useState<HistoryRange | null>('1h');
+  const [startDate, setStartDate] = useState<string>(() => getDateOffsetISOInTimezone(0, tz));
+  const [endDate, setEndDate] = useState<string>(() => getDateOffsetISOInTimezone(0, tz));
+  const [revealV4, setRevealV4] = useState(false);
+  const [revealV6, setRevealV6] = useState(false);
+  const [copiedIp, setCopiedIp] = useState<string | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
+  const [trafficOpen, setTrafficOpen] = useState(false);
+  const [installOpen, setInstallOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [formError, setFormError] = useState('');
+
+  const applyPreset = (next: HistoryRange) => {
+    setPreset(next);
+    const { start, end } = computePresetDates(next, tz);
+    setStartDate(start);
+    setEndDate(end);
+  };
+
+  const revealIp = revealV4 || revealV6;
+
+  useEffect(() => {
+    setRevealV4(false);
+    setRevealV6(false);
+  }, [nodeId]);
+
+  const {
+    data: detailData,
+    isLoading: detailLoading,
+    error: detailError,
+  } = useQuery({
+    queryKey: ['probe', 'detail', nodeId, revealIp],
+    queryFn: () => probeApi.getNodeDetail(nodeId, revealIp),
+    enabled: Boolean(nodeId),
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: historyData, isLoading: historyLoading } = useQuery({
+    queryKey: ['probe', 'history', nodeId, preset, startDate, endDate, tz],
+    queryFn: () =>
+      preset !== null
+        ? probeApi.getHistory(nodeId, { range: preset, tz })
+        : probeApi.getHistory(nodeId, { start: startDate, end: endDate, tz }),
+    enabled: Boolean(nodeId) && (preset !== null || Boolean(startDate && endDate)),
+    refetchInterval: preset === '1h' ? 10_000 : preset !== null || endDate === todayISO ? 60_000 : false,
+    refetchIntervalInBackground: false,
+  });
+
+  // Live SSE updates merged seamlessly into detail view
+  useEffect(() => {
+    if (!nodeId) return;
+    return subscribeProbeStream({
+      onEvent: (ev: ProbeStreamEvent) => {
+        if ((ev.type === 'tick' || ev.type === 'snapshot') && ev.nodes) {
+          const hit = ev.nodes.find((n) => n.node_id === nodeId);
+          if (!hit) return;
+          qc.setQueryData<NodeDetailResponse>(['probe', 'detail', nodeId, revealIp], (prev) => {
+            if (!prev) return prev;
+            return {
+              node: {
+                ...prev.node,
+                ...hit,
+              },
+            };
+          });
+        } else if (ev.type === 'node_deleted' && ev.node_id === nodeId) {
+          navigate('/probe');
+        }
+      },
+    });
+  }, [nodeId, revealIp, qc, navigate]);
+
+  const updateMut = useMutation({
+    mutationFn: (v: { name: string; custom_region: string }) =>
+      probeApi.updateNode(nodeId, {
+        name: v.name,
+        custom_region: v.custom_region,
+      }),
+    onSuccess: () => {
+      setFormError('');
+      setEditOpen(false);
+      void qc.invalidateQueries({ queryKey: ['probe', 'detail', nodeId] });
+      void qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
+      void qc.invalidateQueries({ queryKey: ['auth', 'api-keys', 'schema'] });
+    },
+    onError: (err: Error) => setFormError(err.message),
+  });
+
+  const trafficMut = useMutation({
+    mutationFn: (v: { rx: number; tx: number }) =>
+      probeApi.setTraffic(nodeId, { total_rx_bytes: v.rx, total_tx_bytes: v.tx }),
+    onSuccess: () => {
+      setFormError('');
+      setTrafficOpen(false);
+      qc.invalidateQueries({ queryKey: ['probe', 'detail', nodeId] });
+      qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
+    },
+    onError: (err: Error) => setFormError(err.message),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: async (revokeKeyIds: number[]) => {
+      await probeApi.deleteNode(nodeId);
+      for (const keyId of revokeKeyIds) {
+        try {
+          await coreApi.deleteAPIKey(keyId);
+        } catch {
+          // best-effort cleanup
+        }
+      }
+    },
+    onSuccess: () => {
+      setFormError('');
+      setDeleteOpen(false);
+      void qc.invalidateQueries({ queryKey: ['probe', 'nodes'] });
+      void qc.invalidateQueries({ queryKey: ['auth', 'api-keys'] });
+      void qc.invalidateQueries({ queryKey: ['auth', 'api-keys', 'schema'] });
+      navigate('/probe');
+    },
+    onError: (err: Error) => setFormError(err.message),
+  });
+
+  const copyPublicIP = async (kind: 'v4' | 'v6') => {
+    try {
+      let plain = kind === 'v4' ? detailData?.node.public_ipv4 : detailData?.node.public_ipv6;
+      if (!plain) {
+        const fresh = await probeApi.getNodeDetail(nodeId, true);
+        plain = kind === 'v4' ? fresh.node.public_ipv4 : fresh.node.public_ipv6;
+      }
+      if (!plain) return;
+      await navigator.clipboard.writeText(plain);
+      setCopiedIp(kind);
+      setTimeout(() => setCopiedIp((cur) => (cur === kind ? null : cur)), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const chartRows = useMemo(() => {
+    const pts = historyData?.points ?? [];
+    const gran = historyData?.granularity ?? 'minute';
+    return pts.map((p) => {
+      const row: Record<string, string | number | null | undefined> = {
+        ts: p.ts,
+        label: formatChartTick(p.ts, gran, tz),
+        cpuAvg: p.cpu_pct_avg,
+        cpuMax: p.cpu_pct_max,
+        load1: p.load_1,
+        load5: p.load_5,
+        load15: p.load_15,
+        memPct: Number(formatPercent(p.mem_used_bytes, p.mem_total_bytes).toFixed(1)),
+        memUsedGiB: Number((p.mem_used_bytes / 1024 ** 3).toFixed(2)),
+        diskPct: Number(formatPercent(p.disk_used_bytes, p.disk_total_bytes).toFixed(1)),
+        diskUsedGB: Number((p.disk_used_bytes / 1e9).toFixed(2)),
+        rxBps: p.net_rx_bps_avg,
+        txBps: p.net_tx_bps_avg,
+        rxDeltaBytes: p.net_rx_bytes_delta,
+        txDeltaBytes: p.net_tx_bytes_delta,
+        tempAvg: p.temp_c_avg ?? null,
+        powerAvg: p.power_w_avg ?? null,
+      };
+      if (p.temps) {
+        for (const [k, v] of Object.entries(p.temps)) {
+          row[`t_${k}`] = v;
+        }
+      }
+      if (p.powers) {
+        for (const [k, v] of Object.entries(p.powers)) {
+          row[`p_${k}`] = v;
+        }
+      }
+      return row;
+    });
+  }, [historyData, tz]);
+
+  if (detailLoading) {
+    return <div className="yd-card h-64 animate-pulse bg-zinc-50/70" />;
+  }
+
+  if (detailError || !detailData) {
+    return (
+      <div className="space-y-4">
+        <Link to="/probe" className="yd-btn-ghost">
+          <ArrowLeft className="h-4 w-4" />
+          返回探针列表
+        </Link>
+        <div className="yd-notice-error">
+          {(detailError as Error)?.message || '节点不存在或无权访问'}
+        </div>
+      </div>
+    );
+  }
+
+  const node = detailData.node;
+  const locFull = formatLocationLabel(node.location);
+  const subRegion = formatRegionWithoutCountry(node.location);
+  const tempKeys = historyData?.sensor_keys.temps ?? EMPTY_KEYS;
+  const powerKeys = historyData?.sensor_keys.powers ?? EMPTY_KEYS;
+  const showTempChart = node.capabilities.has_temp_sensor || tempKeys.length > 0;
+  const showPowerChart = node.capabilities.has_power_sensor || powerKeys.length > 0;
+
+  // Match hardware-specific temperature & power readings directly to CPU / GPU cards
+  const cpuTemp = node.online
+    ? (node.sensors?.cpu_temp_c ??
+      node.sensors?.temps?.find((t) =>
+        /k10temp|zenpower|coretemp|cpu|pkg|tctl|tdie/i.test(`${t.key} ${t.label}`),
+      )?.value_c ??
+      node.stats.cpu_temp_c)
+    : undefined;
+  const cpuPower = node.online
+    ? node.sensors?.powers?.find((p) => /rapl|cpu|pkg|zenpower/i.test(`${p.key} ${p.label}`))?.value_w
+    : undefined;
+  const gpuTemp = node.online
+    ? node.sensors?.temps?.find((t) => /amdgpu|nvidia|gpu|nouveau|edge/i.test(`${t.key} ${t.label}`))
+        ?.value_c
+    : undefined;
+  const gpuPower = node.online
+    ? node.sensors?.powers?.find((p) => /amdgpu|nvidia|gpu|ppt/i.test(`${p.key} ${p.label}`))?.value_w
+    : undefined;
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3 min-w-0">
+          <Link to="/probe" className="yd-btn-secondary shrink-0 px-2.5">
+            <ArrowLeft className="h-4 w-4" />
+          </Link>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                  node.online ? 'bg-emerald-500' : 'bg-zinc-300'
+                }`}
+              />
+              <span className="inline-flex shrink-0 items-center" title={locFull}>
+                <FlagIcon location={node.location} />
+              </span>
+              <h1 className="truncate text-lg sm:text-xl font-semibold text-zinc-800">{node.name}</h1>
+              <span className="font-mono text-xs text-zinc-400">({node.node_id})</span>
+            </div>
+            <p className="mt-0.5 text-xs text-zinc-500">
+              {node.online
+                ? `在线 · 已连续运行 ${formatUptime(node.uptime_seconds)}`
+                : `离线 · 最近上报于 ${formatRelativeSeen(node.last_seen_at)}`}
+              {node.agent_version ? ` · Agent v${node.agent_version}` : ''}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setFormError('');
+              setEditOpen(true);
+            }}
+            className="yd-btn-secondary"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            编辑
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFormError('');
+              setTrafficOpen(true);
+            }}
+            className="yd-btn-secondary"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            校准流量
+          </button>
+          <button
+            type="button"
+            onClick={() => setInstallOpen(true)}
+            className="yd-btn-primary border border-transparent px-3 py-1.5"
+          >
+            <Download className="h-3.5 w-3.5" />
+            安装
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFormError('');
+              setDeleteOpen(true);
+            }}
+            className="yd-btn-secondary text-red-600 hover:border-red-200 hover:bg-red-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            删除
+          </button>
+        </div>
+      </div>
+
+      {/* Hardware Profile (with inline per-hardware Temp & Power) + Network & Location */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <div className="yd-card p-4 lg:col-span-2 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-800">
+            <Cpu className="h-4 w-4 text-sky-500" />
+            硬件与系统规格
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs">
+            {/* CPU Card with inline CPU temp & CPU power */}
+            <div className="yd-panel-subtle px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-400">处理器</span>
+                {(cpuTemp !== undefined || cpuPower !== undefined) && (
+                  <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                    {cpuTemp !== undefined && (
+                      <span className="inline-flex items-center gap-0.5 text-amber-600">
+                        <Thermometer className="h-3 w-3" />
+                        {cpuTemp.toFixed(1)}°C
+                      </span>
+                    )}
+                    {cpuPower !== undefined && (
+                      <span className="inline-flex items-center gap-0.5 text-sky-600">
+                        <Zap className="h-3 w-3" />
+                        {cpuPower.toFixed(1)}W
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="mt-1 font-mono font-medium text-zinc-800">
+                {node.system.cpu_model || '—'}
+                {node.system.cpu_cores > 0 && (
+                  <>
+                    {' '}
+                    ({node.system.cpu_cores} <span className="font-sans">核</span>)
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* GPU Card with inline GPU temp & GPU power */}
+            <div className="yd-panel-subtle px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-400">显卡（GPU）</span>
+                {(gpuTemp !== undefined || gpuPower !== undefined) && (
+                  <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                    {gpuTemp !== undefined && (
+                      <span className="inline-flex items-center gap-0.5 text-amber-600">
+                        <Thermometer className="h-3 w-3" />
+                        {gpuTemp.toFixed(1)}°C
+                      </span>
+                    )}
+                    {gpuPower !== undefined && (
+                      <span className="inline-flex items-center gap-0.5 text-sky-600">
+                        <Zap className="h-3 w-3" />
+                        {gpuPower.toFixed(1)}W
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="mt-1 font-mono font-medium text-zinc-800">
+                {node.system.gpu_model || '—'}
+              </div>
+            </div>
+
+            {/* OS & Kernel with OS Logo (+ virtualization only on VMs/containers) */}
+            <div className="yd-panel-subtle px-3 py-2.5">
+              <div className="text-zinc-400">操作系统与内核</div>
+              <div className="mt-1 flex items-center gap-1.5 font-mono font-medium text-zinc-800">
+                <OsIcon distro={node.system.os_distro} />
+                <span className="truncate">
+                  {node.system.os_distro || 'Linux'}
+                  {node.system.kernel_version ? ` · ${node.system.kernel_version}` : ''}
+                  {node.system.arch ? ` (${node.system.arch})` : ''}
+                  {node.system.virtualization ? ` · ${node.system.virtualization}` : ''}
+                </span>
+              </div>
+            </div>
+
+            {/* Physical RAM */}
+            <div className="yd-panel-subtle px-3 py-2.5">
+              <div className="text-zinc-400">物理内存</div>
+              <div className="mt-1 font-mono font-medium text-zinc-800">
+                {node.online ? `${formatBytes(node.stats.mem_used_bytes)} / ` : ''}
+                {formatBytes(node.stats.mem_total_bytes)}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Network Location, Realtime Speed, Traffic & Masked/Revealable IP Card */}
+        <div className="yd-card p-4 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-800">
+            <Globe className="h-4 w-4 text-sky-500" />
+            网络与归属地
+          </div>
+
+          <div className="space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-400">位置</span>
+              <span
+                className="inline-flex items-center gap-1.5 font-medium text-zinc-800"
+                title={locFull}
+              >
+                <FlagIcon location={node.location} />
+                {subRegion && <span>{subRegion}</span>}
+                {node.location.is_custom && (
+                  <span className="text-[10px] text-sky-600">(手动)</span>
+                )}
+              </span>
+            </div>
+            {node.location.asn && (
+              <div className="flex items-center justify-between gap-3">
+                <span className="shrink-0 text-zinc-400">运营商 / ASN</span>
+                <span className="truncate font-mono text-zinc-700" title={node.location.asn}>
+                  {node.location.asn}
+                </span>
+              </div>
+            )}
+
+            <div className="border-t border-zinc-100 pt-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-400">实时网速</span>
+                <span className="font-mono font-medium">
+                  <span className="text-emerald-600">
+                    ↓ {node.online ? formatBps(node.stats.rx_bps) : '0 B/s'}
+                  </span>
+                  <span className="mx-1.5 text-zinc-300">·</span>
+                  <span className="text-sky-600">
+                    ↑ {node.online ? formatBps(node.stats.tx_bps) : '0 B/s'}
+                  </span>
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-400">累计网络流量</span>
+                <span className="font-mono font-medium text-zinc-800">
+                  ↓ {formatBytes(node.stats.total_rx_bytes)} · ↑{' '}
+                  {formatBytes(node.stats.total_tx_bytes)}
+                </span>
+              </div>
+            </div>
+
+            <div className="border-t border-zinc-100 pt-2 space-y-1.5">
+              {node.location.has_ipv4 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-zinc-400">IPv4</span>
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span className="font-mono text-zinc-700 truncate">
+                      {revealV4 && node.public_ipv4 ? node.public_ipv4 : node.location.ipv4_masked}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyPublicIP('v4')}
+                      className="yd-btn-icon p-1 shrink-0"
+                      title="复制公网 IPv4"
+                    >
+                      {copiedIp === 'v4' ? (
+                        <Check className="h-3 w-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRevealV4((v) => !v)}
+                      className="yd-btn-icon p-1 shrink-0"
+                      title={revealV4 ? '隐藏 IPv4 明文' : '显示 IPv4 明文'}
+                    >
+                      {revealV4 ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {node.location.has_ipv6 && (
+                <div className="flex items-start justify-between gap-2">
+                  <span className="shrink-0 pt-0.5 text-zinc-400">IPv6</span>
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span
+                      className={`font-mono text-zinc-700 ${
+                        revealV6 ? 'break-all text-right' : 'truncate max-w-[160px]'
+                      }`}
+                    >
+                      {revealV6 && node.public_ipv6 ? node.public_ipv6 : node.location.ipv6_masked}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyPublicIP('v6')}
+                      className="yd-btn-icon p-1 shrink-0"
+                      title="复制公网 IPv6"
+                    >
+                      {copiedIp === 'v6' ? (
+                        <Check className="h-3 w-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRevealV6((v) => !v)}
+                      className="yd-btn-icon p-1 shrink-0"
+                      title={revealV6 ? '隐藏 IPv6 明文' : '显示 IPv6 明文'}
+                    >
+                      {revealV6 ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!node.location.has_ipv4 && !node.location.has_ipv6 && (
+                <div className="text-zinc-400">
+                  {node.location.is_lan ? '内网直连节点（无公网出口 IP）' : '尚未探测到公网 IP'}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Physical Disks Table */}
+      {node.physical_disks.length > 0 && (
+        <div className="yd-card p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-800">
+              <HardDrive className="h-4 w-4 text-sky-500" />
+              物理硬盘清单（{node.physical_disks.length} 块）
+            </div>
+            <span className="text-xs text-zinc-500">
+              总已用{' '}
+              <span className="font-mono">
+                {formatDiskBytes(node.stats.disk_used_bytes)} /{' '}
+                {formatDiskBytes(node.stats.disk_total_bytes)}
+              </span>
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="yd-table text-xs">
+              <thead className="yd-thead">
+                <tr>
+                  <th className="py-2 pr-3">设备</th>
+                  <th className="py-2 pr-3">型号</th>
+                  <th className="py-2 pr-3">类型</th>
+                  <th className="py-2 pr-3 text-right">物理容量</th>
+                  <th className="py-2 pr-3 text-right">已用 / 可用空间</th>
+                  <th className="py-2 text-right">温度</th>
+                </tr>
+              </thead>
+              <tbody className="yd-tbody">
+                {node.physical_disks.map((d) => {
+                  const pct = formatPercent(d.fs_used_bytes, d.fs_total_bytes);
+                  return (
+                    <tr key={d.device}>
+                      <td className="py-2.5 pr-3 font-mono font-medium text-zinc-700">{d.device}</td>
+                      <td className="py-2.5 pr-3 text-zinc-700">{d.model || '—'}</td>
+                      <td className="py-2.5 pr-3">
+                        <span className="yd-badge yd-badge-neutral font-mono text-[11px]">
+                          {formatDiskKind(d.kind)}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono text-zinc-700">
+                        {formatDiskBytes(d.physical_bytes)}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right">
+                        {d.fs_total_bytes > 0 ? (
+                          <span className="font-mono text-zinc-700">
+                            {formatDiskBytes(d.fs_used_bytes)} / {formatDiskBytes(d.fs_total_bytes)}{' '}
+                            <span className="text-zinc-400">({pct.toFixed(0)}%)</span>
+                          </span>
+                        ) : (
+                          <span className="text-zinc-400">未挂载文件系统</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-zinc-600">
+                        {d.temp_c !== undefined ? `${d.temp_c.toFixed(1)}°C` : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* History Time-Series Section */}
+      <div className="space-y-4">
+        {/* Unified Time Range Filter Card (mirrors MijiaPage / ScreenTimePage / AIUsagePage) */}
+        <div className="yd-card p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2 shrink-0">
+                <h2 className="text-[15px] font-semibold text-zinc-800">历史监控曲线</h2>
+                {historyData && (
+                  <span className="yd-badge yd-badge-neutral text-[11px]">
+                    {GRANULARITY_LABELS[historyData.granularity] ?? historyData.granularity}
+                  </span>
+                )}
+              </div>
+
+              <div className="yd-segment-scroll">
+                {RANGE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => applyPreset(opt.value)}
+                    className={`yd-segment-btn ${
+                      preset === opt.value ? 'yd-segment-active' : 'yd-segment-idle'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid w-full grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:flex sm:w-auto sm:flex-wrap items-center gap-1.5">
+              <DatePicker
+                ariaLabel="开始日期"
+                value={startDate}
+                max={endDate || todayISO}
+                onChange={(v) => {
+                  if (!v) return;
+                  setPreset(null);
+                  setStartDate(v);
+                  if (!endDate || v > endDate) setEndDate(v);
+                }}
+                className="w-full sm:w-[132px] min-w-0"
+              />
+              <span className="text-xs text-zinc-400 text-center">~</span>
+              <DatePicker
+                ariaLabel="结束日期"
+                value={endDate}
+                min={startDate || undefined}
+                max={todayISO}
+                onChange={(v) => {
+                  if (!v) return;
+                  setPreset(null);
+                  setEndDate(v);
+                  if (!startDate || v < startDate) setStartDate(v);
+                }}
+                className="w-full sm:w-[132px] min-w-0"
+              />
+            </div>
+          </div>
+        </div>
+
+        {historyLoading && chartRows.length === 0 ? (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="yd-card h-64 animate-pulse bg-zinc-50/70" />
+            ))}
+          </div>
+        ) : chartRows.length === 0 ? (
+          <div className="yd-empty py-12 text-sm">当前时间窗口内暂无采样数据</div>
+        ) : (
+          <ProbeHistoryCharts
+            chartRows={chartRows}
+            tz={tz}
+            totals={historyData?.totals}
+            tempKeys={tempKeys}
+            powerKeys={powerKeys}
+            showTempChart={showTempChart}
+            showPowerChart={showPowerChart}
+          />
+        )}
+      </div>
+
+      {/* Modals */}
+      <NodeFormModal
+        open={editOpen}
+        mode="edit"
+        initial={node}
+        submitting={updateMut.isPending}
+        error={formError}
+        onClose={() => setEditOpen(false)}
+        onSubmit={(v) => updateMut.mutate(v)}
+      />
+
+      <TrafficCalibrationModal
+        open={trafficOpen}
+        node={node}
+        submitting={trafficMut.isPending}
+        error={formError}
+        onClose={() => setTrafficOpen(false)}
+        onSubmit={(rx, tx) => trafficMut.mutate({ rx, tx })}
+      />
+
+      <InstallProbeModal
+        open={installOpen}
+        nodeId={node.node_id}
+        nodeName={node.name}
+        onClose={() => setInstallOpen(false)}
+      />
+
+      <DeleteNodeModal
+        open={deleteOpen}
+        node={node}
+        submitting={deleteMut.isPending}
+        error={formError}
+        onClose={() => setDeleteOpen(false)}
+        onConfirm={(revokeKeyIds) => deleteMut.mutate(revokeKeyIds)}
+      />
+    </div>
+  );
+}

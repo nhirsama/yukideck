@@ -252,6 +252,13 @@ func (a *App) Shutdown(ctx context.Context) error {
 			return err
 		}
 	}
+	for _, m := range a.modules {
+		if sh, ok := m.(interface{ Shutdown(context.Context) error }); ok {
+			if err := sh.Shutdown(ctx); err != nil && a.logger != nil {
+				a.logger.Error("module shutdown failed", "module", m.Meta().ID, "err", err)
+			}
+		}
+	}
 	if a.pool != nil {
 		a.pool.Close()
 	}

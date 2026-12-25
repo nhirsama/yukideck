@@ -232,14 +232,116 @@ jobs:
           path: dist/yukideck-collector-${{ matrix.name }}${{ matrix.bin_ext }}
           if-no-files-found: error
 
+  prepare_probe:
+    name: Check for Reusable Probe
+    needs: validate
+    if: needs.validate.outputs.is_valid == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      source: ${{ steps.reuse.outputs.source }}
+      build_tag: ${{ steps.reuse.outputs.build_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check build inputs and verify release assets
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! /usr/bin/python3 -c 'import yaml'; then
+            sudo apt-get install -y python3-yaml
+          fi
+          /usr/bin/python3 .github/scripts/reuse_probe.py
+
+      - name: Stage verified binaries and checksums for this release
+        if: steps.reuse.outputs.source != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: reused-probe
+          path: ${{ runner.temp }}/verified-probe/
+          if-no-files-found: error
+
+  probe:
+    name: Build Probe (${{ matrix.name }})
+    needs: [validate, prepare_probe]
+    if: needs.validate.outputs.is_valid == 'true' && needs.prepare_probe.outputs.source == ''
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'probe -> target'
+          key: ${{ matrix.target }}
+          shared-key: probe-${{ matrix.target }}
+
+      - name: Run unit tests
+        working-directory: probe
+        env:
+          YUKIDECK_PROBE_VERSION: ${{ needs.validate.outputs.version }}
+        run: cargo test --locked
+
+      - name: Build static musl release binary
+        working-directory: probe
+        env:
+          YUKIDECK_PROBE_VERSION: ${{ needs.validate.outputs.version }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binary
+        run: ./probe/target/${{ matrix.target }}/release/yukideck-probe --version
+
+      - name: Stage release binary
+        run: |
+          mkdir -p dist
+          cp "probe/target/${{ matrix.target }}/release/yukideck-probe" \
+            "dist/yukideck-probe-${{ matrix.name }}"
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukideck-probe-${{ matrix.name }}
+          path: dist/yukideck-probe-${{ matrix.name }}
+          if-no-files-found: error
+
   release:
     name: Create GitHub Release
-    needs: [validate, docker, prepare_collector, collector]
+    needs: [validate, docker, prepare_collector, collector, prepare_probe, probe]
     if: >-
       !cancelled() && needs.validate.outputs.is_valid == 'true' &&
       needs.docker.result == 'success' && needs.prepare_collector.result == 'success' &&
+      needs.prepare_probe.result == 'success' &&
       (needs.collector.result == 'success' ||
-       (needs.collector.result == 'skipped' && needs.prepare_collector.outputs.source != ''))
+       (needs.collector.result == 'skipped' && needs.prepare_collector.outputs.source != '')) &&
+      (needs.probe.result == 'success' ||
+       (needs.probe.result == 'skipped' && needs.prepare_probe.outputs.source != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -254,15 +356,30 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate checksums for newly built binaries
+      - name: Download probe artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ needs.prepare_probe.outputs.source != '' && 'reused-probe' || 'yukideck-probe-*' }}
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums for newly built collector binaries
         if: needs.prepare_collector.outputs.source == ''
         working-directory: dist
         shell: bash
         run: sha256sum yukideck-collector-* | sort > SHA256SUMS.txt
 
-      - name: Verify collector files before publishing
+      - name: Generate checksums for newly built probe binaries
+        if: needs.prepare_probe.outputs.source == ''
         working-directory: dist
-        run: sha256sum --check --strict SHA256SUMS.txt
+        shell: bash
+        run: sha256sum yukideck-probe-* | sort > PROBE-SHA256SUMS.txt
+
+      - name: Verify release files before publishing
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS.txt
+          sha256sum --check --strict PROBE-SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
@@ -272,6 +389,8 @@ jobs:
           IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
           COLLECTOR_BUILD_TAG: ${{ needs.prepare_collector.outputs.build_tag || github.ref_name }}
           COLLECTOR_SOURCE: ${{ needs.prepare_collector.outputs.source }}
+          PROBE_BUILD_TAG: ${{ needs.prepare_probe.outputs.build_tag || github.ref_name }}
+          PROBE_SOURCE: ${{ needs.prepare_probe.outputs.source }}
           DIGEST: ${{ needs.docker.outputs.digest }}
           REPO: ${{ github.repository }}
         run: |
@@ -297,6 +416,16 @@ jobs:
 
           - \`yukideck-collector-linux-amd64\`
           - \`yukideck-collector-windows-amd64.exe\`
+
+          ### Server Probe Binaries (\`yukideck-probe\`)
+
+          - **Probe build tag**: \`${PROBE_BUILD_TAG}\`
+          ${PROBE_SOURCE:+- Reused from release \`${PROBE_SOURCE}\`}
+
+          Static musl Linux binaries attached to this release (see \`PROBE-SHA256SUMS.txt\`):
+
+          - \`yukideck-probe-linux-amd64\`
+          - \`yukideck-probe-linux-arm64\`
           EOF
           )
 
@@ -311,4 +440,4 @@ jobs:
             gh release create "${TAG}" "${ARGS[@]}" --generate-notes
           fi
 
-          gh release upload "${TAG}" dist/yukideck-collector-* dist/SHA256SUMS.txt --clobber
+          gh release upload "${TAG}" dist/yukideck-collector-* dist/SHA256SUMS.txt dist/yukideck-probe-* dist/PROBE-SHA256SUMS.txt --clobber

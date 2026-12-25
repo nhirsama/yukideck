@@ -7,6 +7,7 @@ import (
 	"yukideck/internal/modules/clipboard"
 	"yukideck/internal/modules/mijia"
 	"yukideck/internal/modules/planner"
+	"yukideck/internal/modules/probe"
 	"yukideck/internal/modules/screen_time"
 	"yukideck/internal/modules/storage"
 )
@@ -23,5 +24,6 @@ func BuildModules(deps module.Deps) []module.Module {
 		clipboard.New(deps),
 		screen_time.New(deps),
 		mijia.New(deps),
+		probe.New(deps),
 	}
 }
