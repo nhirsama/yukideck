@@ -631,8 +631,13 @@ func TestQRLoginScopedCryptoAndAutoRenew(t *testing.T) {
 		t.Fatalf("expected 0 samples for rejected router property, got %d", len(raSamples))
 	}
 	plugSamples, _ := store.ListMetricSamples(ctx, 10, "plug1", MetricElectricPowerW, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
-	if len(plugSamples) != 1 || plugSamples[0].ValueNum != 114 {
-		t.Fatalf("expected plug power sample 114W, got %+v", plugSamples)
+	if len(plugSamples) < 1 || len(plugSamples) > 2 {
+		t.Fatalf("expected 1..2 plug power samples (initial QR poll + explicit poll), got %+v", plugSamples)
+	}
+	for _, s := range plugSamples {
+		if s.ValueNum != 114 {
+			t.Fatalf("expected plug power sample 114W, got %+v", plugSamples)
+		}
 	}
 
 	// 4. Auth expiry circuit breaker + messenger notification.
