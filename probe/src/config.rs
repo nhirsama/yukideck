@@ -12,7 +12,7 @@ pub const PROBE_VERSION: &str = match option_env!("YUKIDECK_PROBE_VERSION") {
 pub struct ProbeConfig {
     pub server_url: String,
     pub api_key: String,
-    pub node_id: Option<String>,
+    pub node_id: String,
     pub interval_secs: u64,
     pub ifaces: Vec<String>,
     pub disable_ip_probe: bool,
@@ -156,8 +156,9 @@ impl ProbeConfig {
         let node_id = cli_node
             .or(env_node)
             .or(file_cfg.node_id)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .unwrap_or_default()
+            .trim()
+            .to_string();
 
         let interval_secs = cli_interval
             .or(env_interval)
@@ -182,6 +183,9 @@ impl ProbeConfig {
             if api_key.is_empty() {
                 return Err("missing API key (--key or YUKIDECK_PROBE_KEY)".to_string());
             }
+            if node_id.is_empty() {
+                return Err("missing node ID (--node or YUKIDECK_PROBE_NODE)".to_string());
+            }
         }
 
         Ok(Self {
@@ -202,13 +206,13 @@ fn print_usage() {
         "yukideck-probe {PROBE_VERSION} - One-way lightweight Linux server probe\n\
         \n\
         USAGE:\n\
-          yukideck-probe --server <URL> --key <API_KEY> [OPTIONS]\n\
+          yukideck-probe --server <URL> --node <NODE_ID> --key <API_KEY> [OPTIONS]\n\
         \n\
         OPTIONS:\n\
           -c, --config <PATH>       Optional TOML config file (env: YUKIDECK_PROBE_CONFIG)\n\
           -s, --server <URL>        YukiDeck base URL (env: YUKIDECK_PROBE_SERVER)\n\
+          -n, --node <ID>           Target node ID (env: YUKIDECK_PROBE_NODE)\n\
           -k, --key <KEY>           YukiDeck API Key with probe:report (env: YUKIDECK_PROBE_KEY)\n\
-          -n, --node <ID>           Optional node ID (required only for wildcard * keys)\n\
           -i, --interval <SECS>     Report interval 1..60s, default 3 (env: YUKIDECK_PROBE_INTERVAL)\n\
               --iface <RULES>       Comma-separated NIC include or -exclude (env: YUKIDECK_PROBE_IFACE)\n\
               --disable-ip-probe    Skip startup/6h public IPv4/IPv6 self-probe\n\

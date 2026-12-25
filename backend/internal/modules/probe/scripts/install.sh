@@ -94,6 +94,7 @@ fi
 
 ENDPOINT="${ENDPOINT%/}"
 [[ -n "${ENDPOINT}" ]] || die "Missing required -e / --endpoint"
+[[ -n "${NODE_ID}" ]]  || die "Missing required -n / --node"
 [[ -n "${API_KEY}" ]]  || die "Missing required -k / --key"
 [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || die "Invalid --interval: ${INTERVAL}"
 
@@ -196,9 +197,7 @@ chmod 0755 "${UNINSTALL_PATH}"
 umask 077
 {
   printf 'YUKIDECK_PROBE_SERVER=%s\n' "${ENDPOINT}"
-  if [[ -n "${NODE_ID}" ]]; then
-    printf 'YUKIDECK_PROBE_NODE=%s\n' "${NODE_ID}"
-  fi
+  printf 'YUKIDECK_PROBE_NODE=%s\n' "${NODE_ID}"
   printf 'YUKIDECK_PROBE_KEY=%s\n' "${API_KEY}"
   printf 'YUKIDECK_PROBE_INTERVAL=%s\n' "${INTERVAL}"
   if [[ -n "${IFACE}" ]]; then

@@ -341,8 +341,7 @@ export function InstallProbeModal({
 
   const installCmd = buildInstallCommand({
     serverUrl: origin,
-    // Dedicated single-node keys auto-infer node_id on server; only attach -n for manually pasted wildcard keys
-    nodeId: manualInput && !tokenFresh ? nodeId : undefined,
+    nodeId,
     apiKey: token,
     intervalSecs,
     iface,

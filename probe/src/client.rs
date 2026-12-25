@@ -45,10 +45,7 @@ impl ProbeClient {
             .timeout_write(Duration::from_secs(5))
             .user_agent(&format!("yukideck-probe/{PROBE_VERSION}"))
             .build();
-        let endpoint = match &cfg.node_id {
-            Some(id) if !id.is_empty() => format!("{}/api/v1/probe/nodes/{}/report", cfg.server_url, id),
-            _ => format!("{}/api/v1/probe/report", cfg.server_url),
-        };
+        let endpoint = format!("{}/api/v1/probe/nodes/{}/report", cfg.server_url, cfg.node_id);
         let auth_header = format!("Bearer {}", cfg.api_key);
         Self {
             agent,

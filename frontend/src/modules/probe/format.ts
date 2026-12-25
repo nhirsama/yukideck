@@ -82,7 +82,7 @@ export const UNINSTALL_COMMAND = 'sudo /opt/yukideck-probe/uninstall.sh';
 
 export interface InstallCommandOptions {
   serverUrl: string;
-  nodeId?: string;
+  nodeId: string;
   apiKey?: string;
   intervalSecs?: number;
   iface?: string;
@@ -98,11 +98,9 @@ export function buildInstallCommand(opts: InstallCommandOptions): string {
   const key = opts.apiKey?.trim() || '<请先生成或轮换专属密钥>';
   const args: string[] = [
     `-e ${shellQuote(cleanUrl)}`,
+    `-n ${shellQuote(opts.nodeId)}`,
     `-k ${shellQuote(key)}`,
   ];
-  if (opts.nodeId?.trim()) {
-    args.push(`-n ${shellQuote(opts.nodeId.trim())}`);
-  }
   if (opts.intervalSecs && opts.intervalSecs !== 3) {
     args.push(`-i ${opts.intervalSecs}`);
   }

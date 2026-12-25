@@ -43,7 +43,6 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	readMW := auth.RequirePermission(PermissionRead, nil)
 
 	// One-way probe heartbeat ingest & authenticated install script (OIDC session or probe:report API Key).
-	r.With(reportAnyMW).Post("/report", httpx.Handle(h.logger, h.reportAuto))
 	r.With(reportMW).Post("/nodes/{node_id}/report", httpx.Handle(h.logger, h.report))
 	r.With(reportAnyMW).Get("/install.sh", h.getInstallScript)
 
@@ -70,27 +69,6 @@ func (h *Handler) getInstallScript(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(installScriptBytes)
-}
-
-func (h *Handler) reportAuto(w http.ResponseWriter, r *http.Request) error {
-	uid, ok := auth.UserID(r.Context())
-	if !ok {
-		return httpx.Unauthorized("未登录")
-	}
-	nodeID, err := resolveSingleNodeIDFromContext(r.Context())
-	if err != nil {
-		return err
-	}
-	var req ReportRequest
-	if err := decodeReportJSON(w, r, MaxReportBodyBytes, &req); err != nil {
-		return err
-	}
-	res, err := h.svc.Report(r.Context(), uid, nodeID, false, httpx.ClientIP(r), req)
-	if err != nil {
-		return err
-	}
-	httpx.JSON(w, http.StatusOK, res)
-	return nil
 }
 
 func (h *Handler) report(w http.ResponseWriter, r *http.Request) error {
@@ -323,42 +301,6 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-}
-
-func resolveSingleNodeIDFromContext(ctx interface {
-	Deadline() (time.Time, bool)
-	Done() <-chan struct{}
-	Err() error
-	Value(any) any
-}) (string, error) {
-	p, ok := auth.PrincipalFromContext(ctx)
-	if !ok {
-		return "", httpx.Unauthorized("未登录")
-	}
-	if p.Kind != auth.PrincipalAPIKey {
-		return "", httpx.BadRequest("当前会话未绑定单一节点，请使用 /nodes/{node_id}/report 指定节点 ID")
-	}
-	seen := make(map[string]struct{})
-	for _, rule := range p.Policies {
-		if rule.Permission != PermissionReport {
-			continue
-		}
-		for _, res := range rule.Resources {
-			if res == "*" {
-				return "", httpx.BadRequest("通配 API Key 需通过 -n <node_id> 指定目标节点 ID")
-			}
-			if res != "" {
-				seen[res] = struct{}{}
-			}
-		}
-	}
-	if len(seen) != 1 {
-		return "", httpx.BadRequest("当前 API Key 绑定了多个节点，请通过 -n <node_id> 指定目标节点 ID")
-	}
-	for id := range seen {
-		return id, nil
-	}
-	return "", httpx.BadRequest("无法从 API Key 推导目标节点 ID")
 }
 
 func canAutoCreateNode(ctx interface{ Value(any) any }) bool {

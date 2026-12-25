@@ -251,8 +251,7 @@ CREATE TABLE IF NOT EXISTS probe_metric_hourly (
 
 | 方法与路径 | 允许鉴权 | API Key 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `POST /api/v1/probe/report` | Bearer | `probe:report` | 单节点专属 Key 自动推导 `node_id` 的极简上报入口（无需传 `-n`） |
-| `POST /api/v1/probe/nodes/{node_id}/report` | Cookie / Bearer | `probe:report`（校验 `{node_id}`） | 显式指定节点 ID 的探针单向状态上报（适配通配 `*` Key 或多节点 Key） |
+| `POST /api/v1/probe/nodes/{node_id}/report` | Cookie / Bearer | `probe:report`（校验 `{node_id}`） | 探针单向状态上报（支持 `gzip` 压缩，节点不存在时仅允许通配 `*` Key 或会话自动注册） |
 | `GET /api/v1/probe/install.sh` | Cookie / Bearer | `probe:report` | 返回内嵌的一键安装脚本（由被控机通过 `curl -H "Authorization: Bearer ydk_..."` 直接拉取执行，复用原有鉴权路由，不开放匿名端点） |
 | `GET /api/v1/probe/nodes` | Cookie / Bearer | `probe:read` | 获取机群汇总统计与全部节点最新状态快照（公网 IP 脱敏） |
 | `GET /api/v1/probe/stream` | 仅 OIDC Cookie | — | SSE 实时事件流：首帧推送 `snapshot`，后续按 2 秒节流合并推送 `tick` 增量与节点变更事件 |

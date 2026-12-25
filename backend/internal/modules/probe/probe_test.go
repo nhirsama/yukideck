@@ -660,7 +660,7 @@ func TestInstallScriptEndpointAuth(t *testing.T) {
 	}
 }
 
-func TestAutoNodeIDReportFromSingleScopedAPIKey(t *testing.T) {
+func TestSingleScopedAPIKeyReportsGPUModel(t *testing.T) {
 	store := newMemStore()
 	svc := NewService(store, &mockGeoResolver{}, nil)
 	h := NewHandler(svc, 1<<20, nil)
@@ -668,7 +668,7 @@ func TestAutoNodeIDReportFromSingleScopedAPIKey(t *testing.T) {
 	h.RegisterRoutes(r)
 
 	ctx := auth.WithUser(context.Background(), &auth.User{ID: 8})
-	created, err := svc.CreateNode(ctx, 8, CreateNodeInput{Name: "自动推导测试机"})
+	created, err := svc.CreateNode(ctx, 8, CreateNodeInput{Name: "单节点上报测试机"})
 	if err != nil {
 		t.Fatalf("create node: %v", err)
 	}
@@ -685,7 +685,7 @@ func TestAutoNodeIDReportFromSingleScopedAPIKey(t *testing.T) {
 		Disk:    ReportDisk{TotalBytes: 100000, UsedBytes: 25000},
 		Network: ReportNetwork{BootID: "b-auto", BootRxBytes: 100, BootTxBytes: 50},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/report", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/nodes/"+created.Node.NodeID+"/report", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(auth.WithPrincipal(req.Context(), &auth.Principal{
 		User: &auth.User{ID: 8},
@@ -697,7 +697,7 @@ func TestAutoNodeIDReportFromSingleScopedAPIKey(t *testing.T) {
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200 on /report with dedicated key, got %d: %s", rr.Code, rr.Body.String())
+		t.Fatalf("expected 200 on /nodes/{node_id}/report with dedicated key, got %d: %s", rr.Code, rr.Body.String())
 	}
 
 	detail, err := svc.GetNodeDetail(ctx, 8, created.Node.NodeID, false)
